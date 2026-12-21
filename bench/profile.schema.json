@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fleet.example/schemas/fleet.json",
+  "type": "object",
+  "required": ["fleet", "profiles"],
+  "properties": {
+    "fleet": {"type": "string"},
+    "profiles": {"type": "array", "items": {"$ref": "#/$defs/profile"}}
+  },
+  "$defs": {
+    "profile": {
+      "type": "object",
+      "required": ["provider", "city", "interval_s", "zone"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 2, "maxLength": 40},
+        "city": {"enum": ["Montreal", "Quebec", "Laval", "Gatineau", "Longueuil", "Sherbrooke"]},
+        "postal_code": {"type": "string", "pattern": "^[A-Z][0-9][A-Z] ?[0-9][A-Z][0-9]$"},
+        "interval_s": {"type": "integer", "minimum": 1, "maximum": 300, "multipleOf": 5},
+        "contact": {"type": "string", "format": "email"},
+        "zone": {"$ref": "#/$defs/point"},
+        "stops": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "allOf": [{"$ref": "#/$defs/point"}],
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "unevaluatedProperties": false
+          }
+        },
+        "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      },
+      "patternProperties": {"^x-": {"type": "object"}},
+      "additionalProperties": false
+    },
+    "point": {
+      "type": "object",
+      "required": ["lat", "lon"],
+      "properties": {
+        "lat": {"type": "number", "minimum": 45.0, "maximum": 47.0},
+        "lon": {"type": "number", "minimum": -74.5, "maximum": -71.0}
+      }
+    }
+  }
+}

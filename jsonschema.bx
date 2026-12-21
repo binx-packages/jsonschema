@@ -1256,6 +1256,7 @@ private fn matcher(src: String, o: Options) -> List[Matcher]! {
 type Cx {
   detail: Bool = false
   all: Bool = false
+  track: Bool = false
   scope: List[Int] = []
   depth: Int = 0
   kpath: String = ""
@@ -1265,24 +1266,77 @@ type Cx {
 /*
   A subschema's result: valid or not, its errors (when collecting them),
   and what it evaluated, for unevaluatedProperties and unevaluatedItems:
-  property names, how many items from the start, every item, or some.
+  the object's members by position, how many items from the start, every
+  item, or some. Positions under 62 are bits of an Int; the collections
+  are only made when needed, so a result costs one small value.
 */
 type Out {
   valid: Bool = true
-  units: List[Unit] = []
-  props: Map[String, Bool] = {}
+  found: List[Unit]? = none
+  props: Int = 0
+  more_props: Map[Int, Bool]? = none
   all_props: Bool = false
   items: Int = 0
   all_items: Bool = false
-  item_at: Map[Int, Bool] = {}
+  item_bits: Int = 0
+  more_items: Map[Int, Bool]? = none
+
+  // The errors found.
+  fn units(self) -> List[Unit] {
+    self.found ?? []
+  }
+
+  fn has_prop(self, k: Int) -> Bool {
+    if k < BITS {
+      return self.props & (1 << k) != 0
+    }
+    (self.more_props ?? {}).has(k)
+  }
+
+  // (Items before self.items aren't asked about.)
+  fn has_item(self, k: Int) -> Bool {
+    if k < BITS {
+      return self.item_bits & (1 << k) != 0
+    }
+    (self.more_items ?? {}).has(k)
+  }
+
+  // The object's member at position k was evaluated.
+  var fn mark_prop(self, k: Int) {
+    if k < BITS {
+      self.props = self.props | (1 << k)
+      return
+    }
+    var m = self.more_props ?? {}
+    m[k] = true
+    self.more_props = m
+  }
+
+  var fn mark_item(self, k: Int) {
+    if k < BITS {
+      self.item_bits = self.item_bits | (1 << k)
+      return
+    }
+    var m = self.more_items ?? {}
+    m[k] = true
+    self.more_items = m
+  }
 
   // Adds what a valid subschema evaluated.
   var fn take(self, o: Out) {
-    for k in o.props.keys() {
-      self.props[k] = true
+    self.props = self.props | o.props
+    self.item_bits = self.item_bits | o.item_bits
+    match o.more_props {
+      some(m) -> for k in m.keys() {
+        self.mark_prop(k)
+      }
+      none -> {}
     }
-    for k in o.item_at.keys() {
-      self.item_at[k] = true
+    match o.more_items {
+      some(m) -> for k in m.keys() {
+        self.mark_item(k)
+      }
+      none -> {}
     }
     if o.all_props {
       self.all_props = true
@@ -1299,8 +1353,9 @@ type Out {
   var fn add(self, o: Out) {
     if not o.valid {
       self.valid = false
-      for u in o.units {
-        self.units.push(u)
+      match o.found {
+        some(us) -> self.found = joined(self.units(), us)
+        none -> {}
       }
     }
     self.take(o)
@@ -1310,7 +1365,9 @@ type Out {
   var fn fail(self, cx: Cx, n: Node, kw: String, why: String, under: List[Unit]) {
     self.valid = false
     if cx.detail {
-      self.units.push(Unit(keyword_location: cx.kpath + "/" + kw, absolute_keyword_location: n.abs + "/" + kw, instance_location: cx.ipath, error: why, errors: under))
+      var us = self.units()
+      us.push(Unit(keyword_location: cx.kpath + "/" + kw, absolute_keyword_location: n.abs + "/" + kw, instance_location: cx.ipath, error: why, errors: under))
+      self.found = us
     }
   }
 
@@ -1320,9 +1377,12 @@ type Out {
       self.take(r)
       return
     }
-    self.fail(cx, n, kw, why, r.units)
+    self.fail(cx, n, kw, why, r.units())
   }
 }
+
+// Positions kept as bits.
+let BITS = 62
 
 // Stop at the first failure?
 private fn stop(o: Out, cx: Cx) -> Bool {
@@ -1349,25 +1409,36 @@ private fn into_nth(cx: Cx, kw: String, k: Int) -> Cx {
   c
 }
 
-// Into an item of the value: keyword path and value path both move.
+// Into an item of the value: keyword path and value path both move,
+// and what the item evaluates is its own business.
 private fn into_item(cx: Cx, kpath: String, k: Int) -> Cx {
-  if not cx.detail {
-    return cx
-  }
   var c = cx
-  c.kpath = cx.kpath + kpath
-  c.ipath = "{cx.ipath}/{k}"
+  c.track = false
+  if cx.detail {
+    c.kpath = cx.kpath + kpath
+    c.ipath = "{cx.ipath}/{k}"
+  }
   c
 }
 
 // Into a member of the value.
 private fn into_member(cx: Cx, kpath: String, name: String) -> Cx {
-  if not cx.detail {
+  var c = cx
+  c.track = false
+  if cx.detail {
+    c.kpath = cx.kpath + kpath
+    c.ipath = cx.ipath + "/" + jsonvalue.escape_pointer(name)
+  }
+  c
+}
+
+// Without collecting annotations (another value's keywords).
+private fn untracked(cx: Cx) -> Cx {
+  if not cx.track {
     return cx
   }
   var c = cx
-  c.kpath = cx.kpath + kpath
-  c.ipath = cx.ipath + "/" + jsonvalue.escape_pointer(name)
+  c.track = false
   c
 }
 
@@ -1387,11 +1458,15 @@ private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
   if n.kind == ALWAYS {
     return Out()
   }
+  let unevaluated_here = n.unevaluated_items >= 0 or n.unevaluated_props >= 0
+  if not cx.detail and not cx.track and not unevaluated_here and not cx.all {
+    return Out(valid: valid(s, i, v, cx.scope, cx.depth))
+  }
   var out = Out()
   if n.kind == NEVER {
     out.valid = false
     if cx.detail {
-      out.units.push(Unit(keyword_location: cx.kpath, absolute_keyword_location: n.abs, instance_location: cx.ipath, error: false_message(cx.kpath)))
+      out.found = [Unit(keyword_location: cx.kpath, absolute_keyword_location: n.abs, instance_location: cx.ipath, error: false_message(cx.kpath))]
     }
     return out
   }
@@ -1401,17 +1476,18 @@ private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
   }
   var c = cx
   c.depth = cx.depth + 1
-  if c.scope.len() == 0 or c.scope[c.scope.len() - 1] != n.res {
+  c.track = cx.track or unevaluated_here
+  if s.dynamic and (c.scope.len() == 0 or c.scope[c.scope.len() - 1] != n.res) {
     c.scope.push(n.res)
   }
   if n.ref >= 0 {
     out.through(eval(s, n.ref, v, into(c, "$ref")), c, n, "$ref", "doesn't match the schema $ref names")
   }
   if n.dynamic_ref >= 0 {
-    out.through(eval(s, dynamic_target(s, n, c), v, into(c, "$dynamicRef")), c, n, "$dynamicRef", "doesn't match the schema $dynamicRef names")
+    out.through(eval(s, dynamic_target(s, n, c.scope), v, into(c, "$dynamicRef")), c, n, "$dynamicRef", "doesn't match the schema $dynamicRef names")
   }
   if n.recursive_ref >= 0 {
-    out.through(eval(s, recursive_target(s, n, c), v, into(c, "$recursiveRef")), c, n, "$recursiveRef", "doesn't match the schema $recursiveRef names")
+    out.through(eval(s, recursive_target(s, n, c.scope), v, into(c, "$recursiveRef")), c, n, "$recursiveRef", "doesn't match the schema $recursiveRef names")
   }
   if stop(out, c) {
     return out
@@ -1420,21 +1496,39 @@ private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
   if stop(out, c) {
     return out
   }
-  out.add(assertions(s, n, v, c))
-  if stop(out, c) {
-    return out
+  if not plain_ok(s, n, v) {
+    out.add(assertions(s, n, v, c))
+    if stop(out, c) {
+      return out
+    }
   }
   match v {
-    Number(t) -> out.add(number_keywords(n, t, c))
-    Str(text) -> out.add(string_keywords(s, n, text, c))
-    Arr(list) -> out.add(array_keywords(s, n, list, c))
-    Obj(f) -> out.add(object_keywords(s, n, f, c))
+    Number(t) -> if not number_ok(n, t) {
+      out.add(number_keywords(n, t, c))
+    }
+    Str(text) -> if not string_ok(n, text) {
+      out.add(string_keywords(n, text, c))
+    }
+    Arr(list) -> if c.detail {
+      out.add(array_keywords(s, n, list, c))
+    } else if array_ok(s, n, list, c.scope, c.depth) {
+      out.take(array_annotations(s, n, list, c))
+    } else {
+      out.valid = false
+    }
+    Obj(f) -> if c.detail {
+      out.add(object_keywords(s, n, f, c))
+    } else if object_ok(s, n, f, c.scope, c.depth) {
+      out.take(object_annotations(n, f))
+    } else {
+      out.valid = false
+    }
     _ -> {}
   }
   if stop(out, c) {
     return out
   }
-  if n.unevaluated_items >= 0 or n.unevaluated_props >= 0 {
+  if unevaluated_here {
     out = unevaluated(s, n, v, c, out)
   }
   out
@@ -1454,11 +1548,11 @@ private fn false_message(kpath: String) -> String {
 
 // The schema a $dynamicRef leads to: the outermost resource of the
 // dynamic scope with that $dynamicAnchor, when the static target has it.
-private fn dynamic_target(s: Schema, n: Node, c: Cx) -> Int {
+private fn dynamic_target(s: Schema, n: Node, scope: List[Int]) -> Int {
   if n.dynamic_name == "" {
     return n.dynamic_ref
   }
-  for r in c.scope {
+  for r in scope {
     match s.resources[r].dynamic[n.dynamic_name] {
       some(x) -> return x
       none -> {}
@@ -1469,12 +1563,12 @@ private fn dynamic_target(s: Schema, n: Node, c: Cx) -> Int {
 
 // The schema a $recursiveRef leads to: with "$recursiveAnchor": true on
 // its target, the outermost such resource of the dynamic scope.
-private fn recursive_target(s: Schema, n: Node, c: Cx) -> Int {
+private fn recursive_target(s: Schema, n: Node, scope: List[Int]) -> Int {
   let target = s.nodes[n.recursive_ref]
   if target.resource < 0 or not s.resources[target.resource].recursive {
     return n.recursive_ref
   }
-  for r in c.scope {
+  for r in scope {
     if s.resources[r].recursive {
       return s.resources[r].node
     }
@@ -1494,7 +1588,7 @@ private fn combinators(s: Schema, n: Node, v: jsonvalue.Value, c: Cx) -> Out {
         out.take(r)
       } else {
         failed += 1
-        under = joined(under, r.units)
+        under = joined(under, r.units())
         if stop(r, c) {
           break
         }
@@ -1515,11 +1609,11 @@ private fn combinators(s: Schema, n: Node, v: jsonvalue.Value, c: Cx) -> Out {
       if r.valid {
         matched = true
         out.take(r)
-        if not s.track {
+        if not c.track {
           break
         }
       } else if c.detail {
-        under = joined(under, r.units)
+        under = joined(under, r.units())
       }
     }
     if not matched {
@@ -1542,7 +1636,7 @@ private fn combinators(s: Schema, n: Node, v: jsonvalue.Value, c: Cx) -> Out {
           break
         }
       } else if c.detail {
-        under = joined(under, r.units)
+        under = joined(under, r.units())
       }
     }
     if matched.len() == 1 {
@@ -1720,6 +1814,275 @@ private fn short(text: String) -> String {
   text.slice(0, end) + "..."
 }
 
+// ================================================================ validating, the quick way
+
+/*
+  Whether `v` matches node `i`, with nothing collected: no errors, no
+  annotations. A node with unevaluatedProperties or unevaluatedItems
+  needs annotations, so it goes through eval.
+*/
+private fn valid(s: Schema, i: Int, v: jsonvalue.Value, scope: List[Int], depth: Int) -> Bool {
+  let n = s.nodes[i]
+  if n.kind != 0 {
+    return n.kind == ALWAYS
+  }
+  if n.unevaluated_items >= 0 or n.unevaluated_props >= 0 or depth >= s.max_depth {
+    return eval(s, i, v, Cx(scope: scope, depth: depth, track: true)).valid
+  }
+  var sc = scope
+  if s.dynamic and (sc.len() == 0 or sc[sc.len() - 1] != n.res) {
+    sc.push(n.res)
+  }
+  let d = depth + 1
+  if n.ref >= 0 and not valid(s, n.ref, v, sc, d) {
+    return false
+  }
+  if n.dynamic_ref >= 0 and not valid(s, dynamic_target(s, n, sc), v, sc, d) {
+    return false
+  }
+  if n.recursive_ref >= 0 and not valid(s, recursive_target(s, n, sc), v, sc, d) {
+    return false
+  }
+  for k in n.all_of {
+    if not valid(s, k, v, sc, d) {
+      return false
+    }
+  }
+  if n.any_of.len() > 0 and not any_valid(s, n.any_of, v, sc, d) {
+    return false
+  }
+  if n.one_of.len() > 0 and count_valid(s, n.one_of, v, sc, d) != 1 {
+    return false
+  }
+  if n.not_schema >= 0 and valid(s, n.not_schema, v, sc, d) {
+    return false
+  }
+  if n.if_schema >= 0 {
+    let branch = if valid(s, n.if_schema, v, sc, d) { n.then_schema } else { n.else_schema }
+    if branch >= 0 and not valid(s, branch, v, sc, d) {
+      return false
+    }
+  }
+  if not plain_ok(s, n, v) {
+    return false
+  }
+  match v {
+    Number(t) -> number_ok(n, t)
+    Str(text) -> string_ok(n, text)
+    Arr(list) -> array_ok(s, n, list, sc, d)
+    Obj(f) -> object_ok(s, n, f, sc, d)
+    _ -> true
+  }
+}
+
+private fn any_valid(s: Schema, nodes: List[Int], v: jsonvalue.Value, sc: List[Int], d: Int) -> Bool {
+  for k in nodes {
+    if valid(s, k, v, sc, d) {
+      return true
+    }
+  }
+  false
+}
+
+// How many match, counting no further than 2.
+private fn count_valid(s: Schema, nodes: List[Int], v: jsonvalue.Value, sc: List[Int], d: Int) -> Int {
+  var count = 0
+  for k in nodes {
+    if valid(s, k, v, sc, d) {
+      count += 1
+      if count > 1 {
+        return count
+      }
+    }
+  }
+  count
+}
+
+// type, const, enum, format and content.
+private fn plain_ok(s: Schema, n: Node, v: jsonvalue.Value) -> Bool {
+  if n.types != 0 and not type_matches(n.types, v) {
+    return false
+  }
+  if n.has_const and not jsonvalue.equal(v, n.const_value) or n.has_enum and not in_list(n.enum_values, v) {
+    return false
+  }
+  if n.format == "" and n.content_encoding == "" and n.content_media == "" {
+    return true
+  }
+  assertions(s, n, v, Cx()).valid
+}
+
+private fn number_ok(n: Node, t: String) -> Bool {
+  if n.maximum != "" and compare(t, n.maximum) > 0 or n.exclusive_maximum != "" and compare(t, n.exclusive_maximum) >= 0 {
+    return false
+  }
+  if n.minimum != "" and compare(t, n.minimum) < 0 or n.exclusive_minimum != "" and compare(t, n.exclusive_minimum) <= 0 {
+    return false
+  }
+  n.multiple_of == "" or multiple_of(t, n.multiple_of)
+}
+
+private fn string_ok(n: Node, text: String) -> Bool {
+  if n.max_length >= 0 or n.min_length >= 0 {
+    let length = code_points(text)
+    if n.max_length >= 0 and length > n.max_length or n.min_length >= 0 and length < n.min_length {
+      return false
+    }
+  }
+  if n.pattern.len() > 0 {
+    let test = n.pattern[0].test
+    return test(text)
+  }
+  true
+}
+
+private fn array_ok(s: Schema, n: Node, list: List[jsonvalue.Value], sc: List[Int], d: Int) -> Bool {
+  let len = list.len()
+  if n.max_items >= 0 and len > n.max_items or n.min_items >= 0 and len < n.min_items {
+    return false
+  }
+  if n.unique and duplicate(list) != "" {
+    return false
+  }
+  for k in 0..len {
+    let schema = if k < n.prefix.len() { n.prefix[k] } else { n.items }
+    if schema >= 0 and not valid(s, schema, list[k], sc, d) {
+      return false
+    }
+  }
+  if n.contains < 0 {
+    return true
+  }
+  var count = 0
+  for item in list {
+    if valid(s, n.contains, item, sc, d) {
+      count += 1
+    }
+  }
+  count >= n.min_contains and (n.max_contains < 0 or count <= n.max_contains)
+}
+
+private fn object_ok(s: Schema, n: Node, f: jsonvalue.Fields, sc: List[Int], d: Int) -> Bool {
+  let len = f.len()
+  if n.max_props >= 0 and len > n.max_props or n.min_props >= 0 and len < n.min_props {
+    return false
+  }
+  for r in n.required {
+    if f.find(r) < 0 {
+      return false
+    }
+  }
+  for dep in n.dependencies {
+    if f.find(dep.name) >= 0 {
+      if dep.node >= 0 {
+        if not valid(s, dep.node, jsonvalue.Obj(f), sc, d) {
+          return false
+        }
+      } else {
+        for r in dep.required {
+          if f.find(r) < 0 {
+            return false
+          }
+        }
+      }
+    }
+  }
+  for k in 0..n.prop_names.len() {
+    match f.get(n.prop_names[k]) {
+      some(val) -> if not valid(s, n.prop_nodes[k], val, sc, d) {
+        return false
+      }
+      none -> {}
+    }
+  }
+  if n.pattern_props.len() > 0 or n.additional >= 0 or n.property_names >= 0 {
+    for k in 0..len {
+      let name = f.name(k)
+      var matched = false
+      for pp in n.pattern_props {
+        if pp.matchers.len() > 0 {
+          let test = pp.matchers[0].test
+          if test(name) {
+            matched = true
+            if not valid(s, pp.node, f.value(k), sc, d) {
+              return false
+            }
+          }
+        }
+      }
+      if not matched and n.additional >= 0 and not n.prop_index.has(name) and not valid(s, n.additional, f.value(k), sc, d) {
+        return false
+      }
+      if n.property_names >= 0 and not valid(s, n.property_names, jsonvalue.string(name), sc, d) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+// What a valid array's keywords evaluated: its prefix, the rest, the
+// items contains matched (2020-12).
+private fn array_annotations(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx) -> Out {
+  var out = Out()
+  out.items = if list.len() < n.prefix.len() { list.len() } else { n.prefix.len() }
+  out.all_items = n.items >= 0
+  if n.contains >= 0 and n.draft == DRAFT2020 {
+    for k in 0..list.len() {
+      if valid(s, n.contains, list[k], c.scope, c.depth) {
+        out.mark_item(k)
+      }
+    }
+  }
+  out
+}
+
+// What a valid object's keywords evaluated: each member properties,
+// patternProperties or additionalProperties looked at.
+private fn object_annotations(n: Node, f: jsonvalue.Fields) -> Out {
+  var out = Out()
+  if n.additional >= 0 {
+    out.all_props = true
+    return out
+  }
+  for k in 0..f.len() {
+    let name = f.name(k)
+    var seen = n.prop_index.has(name)
+    for pp in n.pattern_props {
+      if not seen and pp.matchers.len() > 0 {
+        let test = pp.matchers[0].test
+        seen = test(name)
+      }
+    }
+    if seen {
+      out.mark_prop(k)
+    }
+  }
+  out
+}
+
+// Compares two numbers: as Floats when both are short enough to be
+// exact that way (15 digits at most), exactly otherwise.
+private fn compare(a: String, b: String) -> Int {
+  if a.len() <= 15 and b.len() <= 15 and plain_number(a) and plain_number(b) {
+    let x = a.to_float() ?? 0.0
+    let y = b.to_float() ?? 0.0
+    return if x < y { -1 } else if x > y { 1 } else { 0 }
+  }
+  jsonvalue.compare_numbers(a, b)
+}
+
+// Digits, a sign and a point: no exponent.
+private fn plain_number(t: String) -> Bool {
+  for i in 0..t.len() {
+    let c = t.byte(i)
+    if c == 101 or c == 69 {
+      return false
+    }
+  }
+  true
+}
+
 // ================================================================ keywords: numbers, strings, arrays, objects
 
 private fn number_keywords(n: Node, t: String, c: Cx) -> Out {
@@ -1727,22 +2090,22 @@ private fn number_keywords(n: Node, t: String, c: Cx) -> Out {
   if n.multiple_of != "" and not multiple_of(t, n.multiple_of) {
     out.fail(c, n, "multipleOf", "must be a multiple of {n.multiple_of}, not {t}", [])
   }
-  if n.maximum != "" and jsonvalue.compare_numbers(t, n.maximum) > 0 {
+  if n.maximum != "" and compare(t, n.maximum) > 0 {
     out.fail(c, n, "maximum", "must be at most {n.maximum}, not {t}", [])
   }
-  if n.exclusive_maximum != "" and jsonvalue.compare_numbers(t, n.exclusive_maximum) >= 0 {
+  if n.exclusive_maximum != "" and compare(t, n.exclusive_maximum) >= 0 {
     out.fail(c, n, "exclusiveMaximum", "must be less than {n.exclusive_maximum}, not {t}", [])
   }
-  if n.minimum != "" and jsonvalue.compare_numbers(t, n.minimum) < 0 {
+  if n.minimum != "" and compare(t, n.minimum) < 0 {
     out.fail(c, n, "minimum", "must be at least {n.minimum}, not {t}", [])
   }
-  if n.exclusive_minimum != "" and jsonvalue.compare_numbers(t, n.exclusive_minimum) <= 0 {
+  if n.exclusive_minimum != "" and compare(t, n.exclusive_minimum) <= 0 {
     out.fail(c, n, "exclusiveMinimum", "must be more than {n.exclusive_minimum}, not {t}", [])
   }
   out
 }
 
-private fn string_keywords(s: Schema, n: Node, text: String, c: Cx) -> Out {
+private fn string_keywords(n: Node, text: String, c: Cx) -> Out {
   var out = Out()
   if n.max_length >= 0 or n.min_length >= 0 {
     let length = code_points(text)
@@ -1759,7 +2122,6 @@ private fn string_keywords(s: Schema, n: Node, text: String, c: Cx) -> Out {
       out.fail(c, n, "pattern", "doesn't match the pattern {n.pattern_source}", [])
     }
   }
-  let _ = s
   out
 }
 
@@ -1789,9 +2151,6 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       out.fail(c, n, "uniqueItems", "items {dup} are equal, but must be unique", [])
     }
   }
-  if stop(out, c) {
-    return out
-  }
   let prefixed = if len < n.prefix.len() { len } else { n.prefix.len() }
   if prefixed > 0 {
     var under: List[Unit] = []
@@ -1800,17 +2159,11 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       let r = eval(s, n.prefix[k], list[k], into_item(c, "/{n.prefix_keyword}/{k}", k))
       if not r.valid {
         bad.push("{k}")
-        under = joined(under, r.units)
-        if stop(r, c) {
-          break
-        }
+        under = joined(under, r.units())
       }
     }
     if bad.len() > 0 {
       out.fail(c, n, n.prefix_keyword, "{plural(bad, "item", "items")} {bad.join(", ")} {plural(bad, "doesn't match its schema", "don't match their schemas")}", under)
-      if stop(out, c) {
-        return out
-      }
     }
     out.items = prefixed
   }
@@ -1821,17 +2174,11 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       let r = eval(s, n.items, list[k], into_item(c, "/" + n.items_keyword, k))
       if not r.valid {
         bad.push("{k}")
-        under = joined(under, r.units)
-        if stop(r, c) {
-          break
-        }
+        under = joined(under, r.units())
       }
     }
     if bad.len() > 0 {
       out.fail(c, n, n.items_keyword, "{plural(bad, "item", "items")} {bad.join(", ")} {plural(bad, "doesn't", "don't")} match the schema of {n.items_keyword}", under)
-      if stop(out, c) {
-        return out
-      }
     }
     out.all_items = true
   }
@@ -1841,8 +2188,8 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       let r = eval(s, n.contains, list[k], quiet(into_item(c, "/contains", k)))
       if r.valid {
         count += 1
-        if s.track and n.draft == DRAFT2020 {
-          out.item_at[k] = true
+        if c.track and n.draft == DRAFT2020 {
+          out.mark_item(k)
         }
       }
     }
@@ -1889,9 +2236,6 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
       out.fail(c, n, "required", "is missing {plural(missing, "the property", "the properties")} {missing.join(", ")}", [])
     }
   }
-  if stop(out, c) {
-    return out
-  }
   if n.prop_names.len() > 0 {
     var under: List[Unit] = []
     var bad: List[String] = []
@@ -1901,15 +2245,12 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
         some(val) -> {
           let r = eval(s, n.prop_nodes[k], val, into_member(c, "/properties/" + jsonvalue.escape_pointer(name), name))
           if r.valid {
-            if s.track {
-              out.props[name] = true
+            if c.track {
+              out.mark_prop(f.find(name))
             }
           } else {
             bad.push(name)
-            under = joined(under, r.units)
-            if stop(r, c) {
-              break
-            }
+            under = joined(under, r.units())
           }
         }
         none -> {}
@@ -1917,28 +2258,19 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
     }
     if bad.len() > 0 {
       out.fail(c, n, "properties", "{plural(bad, "the property", "the properties")} {bad.join(", ")} {plural(bad, "doesn't match its schema", "don't match their schemas")}", under)
-      if stop(out, c) {
-        return out
-      }
     }
   }
   if n.pattern_props.len() > 0 or n.additional >= 0 {
     out.add(other_properties(s, n, f, c))
-    if stop(out, c) {
-      return out
-    }
   }
   if n.property_names >= 0 {
     var under: List[Unit] = []
     var bad: List[String] = []
     for k in 0..len {
-      let r = eval(s, n.property_names, jsonvalue.string(f.name(k)), into(c, "propertyNames"))
+      let r = eval(s, n.property_names, jsonvalue.string(f.name(k)), untracked(into(c, "propertyNames")))
       if not r.valid {
         bad.push(f.name(k))
-        under = joined(under, r.units)
-        if stop(r, c) {
-          break
-        }
+        under = joined(under, r.units())
       }
     }
     if bad.len() > 0 {
@@ -1969,31 +2301,25 @@ private fn other_properties(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> O
       matched = true
       let r = eval(s, pp.node, f.value(k), into_member(c, "/patternProperties/" + jsonvalue.escape_pointer(pp.source), name))
       if r.valid {
-        if s.track {
-          out.props[name] = true
+        if c.track {
+          out.mark_prop(k)
         }
       } else {
         bad.push(name)
-        under = joined(under, r.units)
+        under = joined(under, r.units())
       }
-    }
-    if bad.len() > 0 and stop(Out(valid: false), c) {
-      break
     }
     if matched or n.additional < 0 or n.prop_index.has(name) {
       continue
     }
     let r = eval(s, n.additional, f.value(k), into_member(c, "/additionalProperties", name))
     if r.valid {
-      if s.track {
-        out.props[name] = true
+      if c.track {
+        out.mark_prop(k)
       }
     } else {
       extra.push(name)
-      extra_under = joined(extra_under, r.units)
-      if stop(r, c) {
-        break
-      }
+      extra_under = joined(extra_under, r.units())
     }
   }
   if bad.len() > 0 {
@@ -2013,13 +2339,13 @@ private fn unevaluated(s: Schema, n: Node, v: jsonvalue.Value, c: Cx, so_far: Ou
       var under: List[Unit] = []
       var bad: List[String] = []
       for k in out.items..list.len() {
-        if out.item_at.has(k) {
+        if out.has_item(k) {
           continue
         }
         let r = eval(s, n.unevaluated_items, list[k], into_item(c, "/unevaluatedItems", k))
         if not r.valid {
           bad.push("{k}")
-          under = joined(under, r.units)
+          under = joined(under, r.units())
           if stop(r, c) {
             break
           }
@@ -2036,13 +2362,13 @@ private fn unevaluated(s: Schema, n: Node, v: jsonvalue.Value, c: Cx, so_far: Ou
       var bad: List[String] = []
       for k in 0..f.len() {
         let name = f.name(k)
-        if out.props.has(name) {
+        if out.has_prop(k) {
           continue
         }
         let r = eval(s, n.unevaluated_props, f.value(k), into_member(c, "/unevaluatedProperties", name))
         if not r.valid {
           bad.push(name)
-          under = joined(under, r.units)
+          under = joined(under, r.units())
           if stop(r, c) {
             break
           }
@@ -2082,7 +2408,7 @@ private fn content(s: Schema, n: Node, text: String, c: Cx) -> Out {
     return out
   }
   if n.content_schema >= 0 {
-    out.through(eval(s, n.content_schema, parsed, into(c, "contentSchema")), c, n, "contentSchema", "its JSON content doesn't match contentSchema")
+    out.through(eval(s, n.content_schema, parsed, untracked(into(c, "contentSchema"))), c, n, "contentSchema", "its JSON content doesn't match contentSchema")
   }
   out
 }
@@ -2095,6 +2421,13 @@ private fn content(s: Schema, n: Node, text: String, c: Cx) -> Out {
   ea >= eb, C divides A, and A × 10^(ea - eb) has enough 2s and 5s.
 */
 private fn multiple_of(a: String, b: String) -> Bool {
+  let whole = b.to_int() ?? 0
+  if whole > 0 {
+    match a.to_int() {
+      some(x) -> return x % whole == 0
+      none -> {}
+    }
+  }
   let x = jsonvalue.number_parts(a)
   let y = jsonvalue.number_parts(b)
   if x.digits == "" {
@@ -2221,7 +2554,7 @@ private fn subtract_digits(a: String, b: String) -> String {
 type Schema {
   nodes: List[Node]
   resources: List[Resource]
-  track: Bool
+  dynamic: Bool
   max_depth: Int
   short_circuit: Bool
   json: jsonvalue.Options
@@ -2229,16 +2562,19 @@ type Schema {
 
   // Whether the value matches: the quickest check.
   fn is_valid(self, v: jsonvalue.Value) -> Bool {
-    eval(self, 0, v, Cx(all: not self.short_circuit)).valid
+    if self.short_circuit {
+      return valid(self, 0, v, [], 0)
+    }
+    eval(self, 0, v, Cx(all: true)).valid
   }
 
   // Nothing when the value matches; Invalid otherwise, its message
   // listing each error and its fields each failing location's messages.
   fn validate(self, v: jsonvalue.Value) -> ! {
-    if eval(self, 0, v, Cx()).valid {
+    if valid(self, 0, v, [], 0) {
       return
     }
-    let leaves = leaves_of(eval(self, 0, v, Cx(detail: true)).units)
+    let leaves = leaves_of(eval(self, 0, v, Cx(detail: true)).units())
     var lines: List[String] = []
     var fields: Map[String, String] = {}
     for u in leaves {
@@ -2256,14 +2592,14 @@ type Schema {
 
   // Every error, flat (the "basic" output): each failing keyword.
   fn errors(self, v: jsonvalue.Value) -> List[Unit] {
-    flatten(eval(self, 0, v, Cx(detail: true)).units)
+    flatten(eval(self, 0, v, Cx(detail: true)).units())
   }
 
   // The whole result as a tree (the "detailed" output).
   fn check(self, v: jsonvalue.Value) -> Unit {
     let out = eval(self, 0, v, Cx(detail: true))
     let why = if out.valid { "" } else { "doesn't match the schema" }
-    Unit(valid: out.valid, keyword_location: "", absolute_keyword_location: self.nodes[0].abs, instance_location: "", error: why, errors: out.units)
+    Unit(valid: out.valid, keyword_location: "", absolute_keyword_location: self.nodes[0].abs, instance_location: "", error: why, errors: out.units())
   }
 
   // The specification's output: "flag", "basic" or "detailed", as JSON.
@@ -2301,15 +2637,15 @@ fn compile_value(v: jsonvalue.Value, o: Options) -> Schema! {
   }
   let p = prepare(v, o)
   var nodes: List[Node] = []
-  var track = false
+  var dynamic = false
   for i in 0..p.sc.infos.len() {
     let n = compile_node(p, i, o)
-    if n.unevaluated_items >= 0 or n.unevaluated_props >= 0 {
-      track = true
+    if n.dynamic_ref >= 0 or n.recursive_ref >= 0 {
+      dynamic = true
     }
     nodes.push(n)
   }
-  Schema(nodes, p.sc.resources, track, o.max_depth, o.short_circuit, o.json, nodes[0].draft)
+  Schema(nodes, p.sc.resources, dynamic, o.max_depth, o.short_circuit, o.json, nodes[0].draft)
 }
 
 /*

@@ -1,0 +1,95 @@
+/*
+  jsonschema_bench.bx: benchmarks (binx bench). The same work as Go's in
+  bench/go (santhosh-tekuri/jsonschema v6), on the same input: a GPS
+  provider profile schema (bench/profile.schema.json), one profile, one
+  broken profile, and bench/fleet.json, 500 made-up profiles (290 KB,
+  bench/make_input.py writes it).
+
+  A benchmark here can't keep anything between calls, so each one that
+  validates also compiles the schema and reads its input; the "setup"
+  benchmarks time that part alone, to subtract. README.md has the numbers.
+*/
+
+import fs
+import jsonschema
+import jsonvalue
+
+let REPEAT = 100
+
+private fn read(path: String) -> jsonvalue.Value {
+  jsonvalue.parse(fs.read(path) catch "") catch jsonvalue.Null
+}
+
+private fn options() -> jsonschema.Options {
+  jsonschema.Options().with_document("https://fleet.example/schemas/fleet.json", fs.read("bench/profile.schema.json") catch "")
+}
+
+private fn fleet_schema() -> jsonschema.Schema {
+  jsonschema.compile_with(fs.read("bench/profile.schema.json") catch "", options()) catch {
+    panic("the fleet schema doesn't compile")
+  }
+}
+
+private fn profile_schema() -> jsonschema.Schema {
+  jsonschema.compile_with(fs.read("bench/profile_only.schema.json") catch "", options()) catch {
+    panic("the profile schema doesn't compile")
+  }
+}
+
+// Reading and compiling the fleet schema (its metaschema check included, as Go's).
+fn bench_compile() -> Int {
+  fleet_schema().draft()
+}
+
+// Setup for the profile benchmarks: compiling, reading both profiles.
+fn bench_setup_profile() -> Int {
+  let s = profile_schema()
+  read("bench/profile.json").len() + read("bench/profile_bad.json").len() + s.draft()
+}
+
+// The setup, then a valid profile validated 100 times.
+fn bench_valid_profile_x100() -> Int {
+  let s = profile_schema()
+  let v = read("bench/profile.json")
+  let _ = read("bench/profile_bad.json")
+  var n = 0
+  for _i in 0..REPEAT {
+    s.validate(v) catch {
+      panic("invalid")
+    }
+    n += 1
+  }
+  n
+}
+
+// The setup, then a broken profile's errors listed 100 times.
+fn bench_invalid_profile_errors_x100() -> Int {
+  let s = profile_schema()
+  let _ = read("bench/profile.json")
+  let v = read("bench/profile_bad.json")
+  var n = 0
+  for _i in 0..REPEAT {
+    n += s.errors(v).len()
+  }
+  n
+}
+
+// Setup for the fleet: compiling, reading 290 KB.
+fn bench_setup_fleet() -> Int {
+  let s = fleet_schema()
+  read("bench/fleet.json").len() + s.draft()
+}
+
+// The setup, then 500 profiles validated 10 times.
+fn bench_fleet_x10() -> Int {
+  let s = fleet_schema()
+  let v = read("bench/fleet.json")
+  var n = 0
+  for _i in 0..10 {
+    s.validate(v) catch {
+      panic("invalid fleet")
+    }
+    n += 1
+  }
+  n
+}

@@ -1,0 +1,46 @@
+{
+ "provider": "provider-000",
+ "city": "Laval",
+ "postal_code": "H7N 5H9",
+ "interval_s": 10,
+ "contact": "dispatch0@fleet.example",
+ "zone": {
+  "lat": 45.79482,
+  "lon": -73.80343
+ },
+ "stops": [
+  {
+   "name": "stop 0",
+   "lat": 45.49413,
+   "lon": -72.73442
+  },
+  {
+   "name": "stop 1",
+   "lat": 46.3097,
+   "lon": -73.4706
+  },
+  {
+   "name": "stop 2",
+   "lat": 45.48595,
+   "lon": -73.06366
+  },
+  {
+   "name": "stop 3",
+   "lat": 45.64066,
+   "lon": -72.79791
+  },
+  {
+   "name": "stop 4",
+   "lat": 45.45911,
+   "lon": -72.76909
+  }
+ ],
+ "tags": [
+  "parcels",
+  "food"
+ ],
+ "x-vendor": {
+  "model": "T-100",
+  "firmware": "2.4.1"
+ }
+}

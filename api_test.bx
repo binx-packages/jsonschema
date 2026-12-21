@@ -292,7 +292,40 @@ fn test_short_circuits_stop_early() -> ! {
   for t in tests {
     let s = jsonschema.compile(t)
     assert(not s.is_valid(value('{"a": 1, "b": 2}')) or not s.is_valid(value("[1, 2]")), t)
+
+    // unevaluated* keep annotations, so these go the long way, and stop there too.
+    let tracked = jsonschema.compile('{"unevaluatedItems": true, "unevaluatedProperties": true, ' + t.slice(1, t.len()))
+    assert(not tracked.is_valid(value('{"a": 1, "b": 2}')) or not tracked.is_valid(value("[1, 2]")), t)
   }
+}
+
+// Past 62 members or items, what was evaluated is kept in a map.
+fn test_long_objects_and_arrays_keep_their_annotations() -> ! {
+  var names: List[String] = []
+  var items: List[String] = []
+  for k in 0..80 {
+    names.push("\"p{k}\": {k}")
+    items.push("{k}")
+  }
+  let object = value("\{" + names.join(", ") + "}")
+  let array = value("[" + items.join(", ") + "]")
+  let props = jsonschema.compile('{"anyOf": [{"patternProperties": {"^p": true}}], "unevaluatedProperties": false}')
+  assert(props.is_valid(object))
+  assert_eq(props.errors(object).len(), 0)
+  let none_known = jsonschema.compile('{"anyOf": [{"properties": {"p1": true}}], "unevaluatedProperties": false}')
+  assert(not none_known.is_valid(object))
+  let contains = jsonschema.compile('{"anyOf": [{"contains": {"type": "integer"}}], "unevaluatedItems": false}')
+  assert(contains.is_valid(array))
+  assert_eq(contains.errors(array).len(), 0)
+  let some = jsonschema.compile('{"anyOf": [{"contains": {"maximum": 70}}], "unevaluatedItems": false}')
+  assert(not some.is_valid(array))
+  assert_eq(some.errors(array).len(), 10)
+}
+
+// A pattern that can't run, ignored, matches nothing.
+fn test_ignored_patterns_match_nothing() -> ! {
+  let s = jsonschema.compile_with('{"patternProperties": {"(?=a)": false}}', jsonschema.Options(unsupported_patterns: "ignore"))
+  assert_eq(s.errors(value('{"a": 1}')).len(), 0)
 }
 
 fn test_multiple_of_is_exact() -> ! {
@@ -304,6 +337,9 @@ fn test_multiple_of_is_exact() -> ! {
   let tenth = jsonschema.compile('{"multipleOf": 0.1}')
   assert(tenth.is_valid(value("14.975")) == false)
   assert(tenth.is_valid(value("1e400")))
+  let four = jsonschema.compile('{"multipleOf": 4}')
+  assert(four.is_valid(value("1e400")))
+  assert(not four.is_valid(value("1e-400")))
   let eighth = jsonschema.compile('{"multipleOf": 0.125}')
   assert(eighth.is_valid(value("2.375")))
   assert(not eighth.is_valid(value("2.3")))
