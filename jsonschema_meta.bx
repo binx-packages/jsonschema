@@ -57,8 +57,3 @@ fn text(uri: String) -> String? {
   }
   none
 }
-
-// Every metaschema's URI.
-fn uris() -> List[String] {
-  URIS
-}

@@ -1,0 +1,124 @@
+/*
+  jsonschema_ecma_test.bx: ECMA-262 patterns, checked and turned into
+  RE2. Each case: the pattern, then "invalid: why", "unsupported: why",
+  or the RE2 text it becomes.
+*/
+
+import jsonschema_ecma as ecma
+import regex
+
+private fn outcome(p: String) -> String {
+  let t = ecma.translate(p)
+  if not t.valid {
+    return "invalid: " + t.reason
+  }
+  if not t.supported {
+    return "unsupported: " + t.reason
+  }
+  t.pattern
+}
+
+fn test_valid_patterns_become_re2() {
+  let cases = [
+    ['(?:a)|b', '(?:a)|b'],
+    ['(?<é_1>a)', '(?P<é_1>a)'],
+    ['a{2,}', 'a{2,}'],
+    ['a{,2}x', ''],
+    ['^\bx\B$', '^\bx\B$'],
+    ['\p{gc=Lu}\P{Script=Greek}\p{sc=Latin}\p{scx=Han}\p{General_Category=L}\p{Script_Extensions=Greek}', '\p{Lu}\P{Greek}\p{Latin}\p{Han}\p{L}\p{Greek}'],
+    ['\0\x41\x4a\x4A\u0042\u{1F600}', '\x{0}\x{41}\x{4a}\x{4a}\x{42}\x{1f600}'],
+    ['\uD83D\uDE00', '\x{1f600}'],
+    ['\uD83D', '\x{d83d}'],
+    ['\uD83Dx', '\x{d83d}x'],
+    ['\uD83D\u0041', '\x{d83d}\x{41}'],
+    ['\uD83D\u00', 'invalid: \x and \u need 4 hexadecimal digits'],
+    ['\$\/\.\t\n\v\f\r', '\x{24}\x{2f}\x{2e}\x{9}\x{a}\x{b}\x{c}\x{d}'],
+    ['a/b.', 'a\/b[^\n\r\x{2028}\x{2029}]'],
+    ['[\w\D\s\S]', '[\w\D\x{9}-\x{d}\x{20}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}\x{0}-\x{8}\x{e}-\x{1f}\x{21}-\x{9f}\x{a1}-\x{167f}\x{1681}-\x{1fff}\x{200b}-\x{2027}\x{202a}-\x{202e}\x{2030}-\x{205e}\x{2060}-\x{2fff}\x{3001}-\x{fefe}\x{ff00}-\x{10ffff}]'],
+    ['[\p{L}\b\-\x41-\x5A]', '[\p{L}\x{8}\x{2d}\x{41}-\x{5a}]'],
+    ['[a-]', '[\x{61}\x{2d}]'],
+    ['[é-ü]', '[\x{e9}-\x{fc}]'],
+  ]
+  for c in cases {
+    if c[1] == "" {
+      continue
+    }
+    assert_eq(outcome(c[0]), c[1])
+  }
+  assert_eq(outcome('a{,2}x'), "invalid: a lone '\{' must be escaped")
+}
+
+fn test_invalid_patterns_say_why() {
+  let cases = [
+    ['(a', "a group isn't closed: missing )"],
+    ['(?<1a>x)', "a group's name must be letters, digits, _ and $, not starting with a digit"],
+    ['(?<a b>x)', "a group's name must be letters, digits, _ and $, not starting with a digit"],
+    ['(?<>x)', "a group's name must be letters, digits, _ and $, not starting with a digit"],
+    ['a{', "a lone '\{' must be escaped"],
+    ['a{1,2,3}', "a lone '\{' must be escaped"],
+    ['a{1,x}', "a lone '\{' must be escaped"],
+    ['{1}', 'a quantifier has nothing to repeat'],
+    ['a{3,1}', 'the numbers of {3,1} are out of order'],
+    ['a}', "a lone '}' must be escaped"],
+    ['\k', '\k must be followed by <name>'],
+    ['\k<1>', '\k must be followed by <name>'],
+    ['\p', '\p must be followed by {name}'],
+    ['\pL', '\p must be followed by {name}'],
+    ['\p{Foo=Bar}', 'unknown Unicode property Foo'],
+    ['\p{}', '\p{} needs a name'],
+    ['\01', '\0 can\'t be followed by a digit'],
+    ['\xZZ', '\x and \u need 2 hexadecimal digits'],
+    ['\x4', '\x and \u need 2 hexadecimal digits'],
+    ['\u{110000}', '\u{...} needs a code point in hexadecimal'],
+    ['\u{}', '\u{...} needs a code point in hexadecimal'],
+    ['\c1', '\c must be followed by a letter'],
+    ['\c', '\c must be followed by a letter'],
+    ['\é', "\\é isn't an escape ECMA-262 knows"],
+    ['[\d-a]', "a class like \\d can't be the end of a range"],
+    ['[a-\d]', "a class like \\d can't be the end of a range"],
+    ['[ab', "a [ isn't closed: missing ]"],
+    ['[a-', "a [ isn't closed: missing ]"],
+    ["[\\", "the pattern ends with a lone \\"],
+    ['[\q]', "\\q isn't an escape ECMA-262 knows"],
+    ['[\p{}]', '\p{} needs a name'],
+    ['[a-\p{}]', '\p{} needs a name'],
+    ['^*', 'a quantifier has nothing to repeat'],
+    ['a**', 'a quantifier has nothing to repeat'],
+    ['(?i)a', '(? must be followed by :, =, !, <= , <! or <name>'],
+  ]
+  for c in cases {
+    assert_eq(outcome(c[0]), "invalid: " + c[1])
+    assert(not ecma.valid(c[0]), c[0])
+  }
+}
+
+fn test_unsupported_patterns_are_valid() {
+  assert_eq(outcome('(a)\12'), "unsupported: backreferences")
+  assert_eq(outcome('(?<n>a)\k<n>'), "unsupported: backreferences")
+  assert_eq(outcome('(?=a)(?!b)(?<=c)(?<!d)'), "unsupported: lookahead and lookbehind")
+  assert_eq(outcome('a{1001}'), "unsupported: repetition counts over 1000")
+  assert(ecma.valid('(?<=a+)b'))
+}
+
+// What the translations match, through the regex package.
+fn test_translations_match_like_ecma() -> ! {
+  let dot = regex.compile(ecma.translate('^.$').pattern)
+  assert(dot.matches("é"))
+  assert(not dot.matches("\r"))
+  let space = regex.compile(ecma.translate('^\s$').pattern)
+  assert(space.matches(" "))
+  assert(not space.matches("a"))
+  let nothing = regex.compile(ecma.translate('[]').pattern)
+  assert(not nothing.matches("a"))
+  let anything = regex.compile(ecma.translate('^[^]$').pattern)
+  assert(anything.matches("\n"))
+}
+
+fn test_utf8_helpers() {
+  assert_eq(ecma.width(0x41), 1)
+  assert_eq(ecma.width(0xC3), 2)
+  assert_eq(ecma.width(0xE2), 3)
+  assert_eq(ecma.width(0xF0), 4)
+  assert_eq(ecma.code_point("é", 0), 0xE9)
+  assert_eq(ecma.code_point("😀", 0), 0x1F600)
+}

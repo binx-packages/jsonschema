@@ -350,11 +350,7 @@ private fn remove_dots(path: String) -> String {
       out.push(p)
     }
   }
-  let joined = out.join("/")
-  if absolute and not joined.starts_with("/") {
-    return "/" + joined
-  }
-  joined
+  out.join("/")
 }
 
 private fn drop_last(xs: List[String]) -> List[String] {
@@ -472,6 +468,7 @@ type Docs {
 type Dialect {
   draft: Int
   vocab: Int
+  missing: String = ""
 }
 
 // Keywords whose value is one schema, a list of them, or a map of them.
@@ -521,7 +518,7 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
     let idx = sc.infos.len()
     sc.index[key] = idx
     var base = p.base
-    var dialect = Dialect(p.draft, p.vocab)
+    var dialect = Dialect(draft: p.draft, vocab: p.vocab)
     var res = p.res
     var res_ptr = p.res_ptr
     var root = false
@@ -532,11 +529,11 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
     }
     if dialect.vocab < 0 {
       sc.problems.push(dialect_problem(fields))
-      dialect = Dialect(dialect.draft, STANDARD)
+      dialect = Dialect(draft: dialect.draft, vocab: STANDARD)
     }
     if dialect.draft < 0 {
-      sc.missing.push(without_fragment((fields.get("$schema") ?? jsonvalue.Null).as_string() ?? ""))
-      dialect = Dialect(p.draft, p.vocab)
+      sc.missing.push(dialect.missing)
+      dialect = Dialect(draft: p.draft, vocab: p.vocab)
     }
     let draft = dialect.draft
     let ref_only = draft == DRAFT7 and fields.find("$ref") >= 0
@@ -629,20 +626,27 @@ private fn dialect_of(uri: String, current: Dialect, docs: Docs, depth: Int) -> 
   let u = without_fragment(uri)
   let known = known_draft(u)
   if known > 0 {
-    return Dialect(known, STANDARD)
+    return Dialect(draft: known, vocab: STANDARD)
   }
   let doc = docs.values[u] ?? jsonvalue.Null
   if not doc.is_object() {
-    return Dialect(-1, current.vocab)
+    return Dialect(draft: -1, vocab: current.vocab, missing: u)
   }
   let own = (doc.get("$schema") ?? jsonvalue.Null).as_string() ?? ""
   var draft = known_draft(without_fragment(own))
+  if draft < 0 and own != "" and depth < 8 {
+    let inner = dialect_of(own, current, docs, depth + 1)
+    if inner.draft < 0 {
+      return inner
+    }
+    draft = inner.draft
+  }
   if draft < 0 {
-    draft = if own != "" and depth < 8 { dialect_of(own, current, docs, depth + 1).draft } else { current.draft }
+    draft = current.draft
   }
   match doc.get("$vocabulary") {
-    some(v) -> Dialect(draft, vocabularies(v, draft))
-    none -> Dialect(draft, STANDARD)
+    some(v) -> Dialect(draft: draft, vocab: vocabularies(v, draft))
+    none -> Dialect(draft: draft, vocab: STANDARD)
   }
 }
 
@@ -871,8 +875,7 @@ private fn parse_document(uri: String, text: String, o: Options) -> jsonvalue.Va
 
 // ================================================================ compiled schemas: nodes
 
-// What a node is: a schema object, `true` or `false`.
-let SCHEMA = 0
+// What a node is: a schema object (0), `true` or `false`.
 let ALWAYS = 1
 let NEVER = 2
 
@@ -893,10 +896,10 @@ type Dependency {
 // One schema, compiled: subschemas are node numbers, absent keywords -1 or empty.
 type Node {
   kind: Int = 0
-  abs: String = ""
-  resource: Int = -1
-  res: Int = 0
-  draft: Int = 2020
+  abs: String
+  resource: Int
+  res: Int
+  draft: Int
   ref: Int = -1
   dynamic_ref: Int = -1
   dynamic_name: String = ""
@@ -1388,7 +1391,7 @@ private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
   if n.kind == NEVER {
     out.valid = false
     if cx.detail {
-      out.units.push(Unit(keyword_location: cx.kpath, absolute_keyword_location: n.abs, instance_location: cx.ipath, error: "no value is allowed here: the schema is false"))
+      out.units.push(Unit(keyword_location: cx.kpath, absolute_keyword_location: n.abs, instance_location: cx.ipath, error: false_message(cx.kpath)))
     }
     return out
   }
@@ -1435,6 +1438,18 @@ private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
     out = unevaluated(s, n, v, c, out)
   }
   out
+}
+
+// Why a `false` schema failed, said by the keyword that holds it.
+private fn false_message(kpath: String) -> String {
+  let kw = kpath.slice(last_slash(kpath) + 1, kpath.len())
+  if kw == "additionalProperties" or kw == "unevaluatedProperties" {
+    return "the property isn't allowed by {kw}"
+  }
+  if kw == "items" or kw == "additionalItems" or kw == "unevaluatedItems" {
+    return "the item isn't allowed by {kw}"
+  }
+  "no value is allowed here: the schema is false"
 }
 
 // The schema a $dynamicRef leads to: the outermost resource of the
@@ -1598,6 +1613,14 @@ private fn dependencies(s: Schema, n: Node, v: jsonvalue.Value, f: jsonvalue.Fie
     }
   }
   out
+}
+
+// One word or the other, by how many names there are.
+private fn plural(names: List[String], one: String, many: String) -> String {
+  if names.len() == 1 {
+    return one
+  }
+  many
 }
 
 private fn joined(a: List[Unit], b: List[Unit]) -> List[Unit] {
@@ -1784,8 +1807,10 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       }
     }
     if bad.len() > 0 {
-      out.fail(c, n, n.prefix_keyword, "items {bad.join(", ")} don't match their schemas", under)
-      return out
+      out.fail(c, n, n.prefix_keyword, "{plural(bad, "item", "items")} {bad.join(", ")} {plural(bad, "doesn't match its schema", "don't match their schemas")}", under)
+      if stop(out, c) {
+        return out
+      }
     }
     out.items = prefixed
   }
@@ -1803,8 +1828,10 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       }
     }
     if bad.len() > 0 {
-      out.fail(c, n, n.items_keyword, "items {bad.join(", ")} don't match the schema of {n.items_keyword}", under)
-      return out
+      out.fail(c, n, n.items_keyword, "{plural(bad, "item", "items")} {bad.join(", ")} {plural(bad, "doesn't", "don't")} match the schema of {n.items_keyword}", under)
+      if stop(out, c) {
+        return out
+      }
     }
     out.all_items = true
   }
@@ -1859,7 +1886,7 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
       }
     }
     if missing.len() > 0 {
-      out.fail(c, n, "required", "is missing {if missing.len() == 1 { "the property" } else { "the properties" }} {missing.join(", ")}", [])
+      out.fail(c, n, "required", "is missing {plural(missing, "the property", "the properties")} {missing.join(", ")}", [])
     }
   }
   if stop(out, c) {
@@ -1889,7 +1916,7 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
       }
     }
     if bad.len() > 0 {
-      out.fail(c, n, "properties", "the properties {bad.join(", ")} don't match their schemas", under)
+      out.fail(c, n, "properties", "{plural(bad, "the property", "the properties")} {bad.join(", ")} {plural(bad, "doesn't match its schema", "don't match their schemas")}", under)
       if stop(out, c) {
         return out
       }
@@ -1915,7 +1942,7 @@ private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Ou
       }
     }
     if bad.len() > 0 {
-      out.fail(c, n, "propertyNames", "the property names {bad.join(", ")} don't match the schema of propertyNames", under)
+      out.fail(c, n, "propertyNames", "{plural(bad, "the property name", "the property names")} {bad.join(", ")} {plural(bad, "doesn't", "don't")} match the schema of propertyNames", under)
     }
   }
   out
@@ -1970,10 +1997,10 @@ private fn other_properties(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> O
     }
   }
   if bad.len() > 0 {
-    out.fail(c, n, "patternProperties", "the properties {bad.join(", ")} don't match their patterns' schemas", under)
+    out.fail(c, n, "patternProperties", "{plural(bad, "the property", "the properties")} {bad.join(", ")} {plural(bad, "doesn't match the schema of its pattern", "don't match the schemas of their patterns")}", under)
   }
   if extra.len() > 0 {
-    out.fail(c, n, "additionalProperties", "the properties {extra.join(", ")} aren't allowed by additionalProperties", extra_under)
+    out.fail(c, n, "additionalProperties", "{plural(extra, "the property", "the properties")} {extra.join(", ")} {plural(extra, "isn't", "aren't")} allowed by additionalProperties", extra_under)
   }
   out
 }
@@ -1999,7 +2026,7 @@ private fn unevaluated(s: Schema, n: Node, v: jsonvalue.Value, c: Cx, so_far: Ou
         }
       }
       if bad.len() > 0 {
-        out.fail(c, n, "unevaluatedItems", "items {bad.join(", ")} aren't allowed by unevaluatedItems", under)
+        out.fail(c, n, "unevaluatedItems", "{plural(bad, "item", "items")} {bad.join(", ")} {plural(bad, "isn't", "aren't")} allowed by unevaluatedItems", under)
       } else {
         out.all_items = true
       }
@@ -2022,7 +2049,7 @@ private fn unevaluated(s: Schema, n: Node, v: jsonvalue.Value, c: Cx, so_far: Ou
         }
       }
       if bad.len() > 0 {
-        out.fail(c, n, "unevaluatedProperties", "the properties {bad.join(", ")} aren't allowed by unevaluatedProperties", under)
+        out.fail(c, n, "unevaluatedProperties", "{plural(bad, "the property", "the properties")} {bad.join(", ")} {plural(bad, "isn't", "aren't")} allowed by unevaluatedProperties", under)
       } else {
         out.all_props = true
       }
@@ -2295,6 +2322,7 @@ fn check_schema(v: jsonvalue.Value, o: Options) -> ! {
   let doc = load(uri, o)
   var mo = o
   mo.validate_schema = false
+  mo.max_documents = METASCHEMA_DOCUMENTS
   mo.base_uri = uri
   mo.assert_format = "never"
   let m = compile_value(doc, mo)
@@ -2302,6 +2330,9 @@ fn check_schema(v: jsonvalue.Value, o: Options) -> ! {
     return Invalid("jsonschema: the schema doesn't match its metaschema {uri}: {e.message.replace("jsonschema: the value doesn't match the schema: ", "")}", e.fields)
   }
 }
+
+// The most documents a metaschema loads: its vocabularies.
+let METASCHEMA_DOCUMENTS = 64
 
 // The metaschema of a draft.
 fn metaschema_uri(draft: Int) -> String {

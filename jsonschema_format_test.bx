@@ -1,0 +1,72 @@
+/*
+  jsonschema_format_test.bx: the formats, beyond what the official suite
+  already covers (suite_test.bx).
+*/
+
+import jsonschema_format as format
+
+private fn all(name: String, values: List[String], want: Bool) {
+  for v in values {
+    assert(format.check(name, v) == want, "{name} {v}: expected {want}")
+  }
+}
+
+fn test_every_format_is_known() {
+  assert_eq(format.names().len(), 19)
+  assert(format.known("idn-hostname"))
+  assert(not format.known("postal-code"))
+  assert(format.check("postal-code", "H2X 1Y4"))
+}
+
+fn test_dates_and_times() {
+  all("date-time", ["2026-12-17T09:30:00-05:00", "2026-12-17t14:30:00.5z"], true)
+  all("date-time", ["2026-12-17 09:30:00-05:00", "2026-12-17T09:30:00"], false)
+  all("date", ["2024-02-29", "2026-11-30"], true)
+  all("time", ["09:30:00-05:00", "18:59:60-05:00"], true)
+  all("duration", ["PT2H15M", "P1W"], true)
+}
+
+fn test_emails() {
+  all("email", ["livraison@cafe-montreal.example", "\"quoted name\"@quebec.example", "a@[IPv6:2001:db8::1]"], true)
+  all("email", ["\"a\tb\"@iana.org", "\"a\\é\"@iana.org", "\"é\"@iana.org", "a@ab--c.com"], false)
+  all("idn-email", ["josée@québec.example", "\"é\"@iana.org"], true)
+}
+
+fn test_host_names() {
+  all("hostname", ["montreal.example", "xn--qubec-csa.example"], true)
+  all("hostname", ["ab--c.example", "xn--abc"], false)
+  all("idn-hostname", ["québec.example", "abc.א", "אְ", "بً‌ب", "ب‌ًب", "ب‌ا"], true)
+  all("idn-hostname", ["ab--cd.example", "אa", "a😀", "ب‌ء", "ء‌ب"], false)
+}
+
+fn test_punycode() {
+  assert_eq(format.punycode_encode([113, 117, 233, 98, 101, 99]), "qubec-csa")
+  assert_eq(format.punycode_decode("qubec-csa").len(), 6)
+  assert_eq(format.punycode_decode("é-abc").len(), 0)
+  assert_eq(format.punycode_decode("99999999").len(), 0)
+  assert_eq(format.punycode_decode("zzzzzzzzzzzz").len(), 0)
+  assert_eq(format.punycode_decode("ab-c").len(), 0)
+  assert_eq(format.punycode_decode(format.punycode_encode([0xD800])).len(), 0)
+}
+
+fn test_ip_addresses() {
+  all("ipv4", ["192.0.2.1"], true)
+  all("ipv6", ["2001:db8::1", "::ffff:192.0.2.1"], true)
+  all("ipv6", [""], false)
+}
+
+fn test_uris() {
+  all("uri", ["https://montreal.example:8443/livraisons?ville=Laval#fin", "http://[v1.fe]/", "urn:isbn:0451450523"], true)
+  all("uri", ["http://a/?b c", "http://[::1", "http://[::1]x", "http://a#b c"], false)
+  all("iri", ["https://québec.example/rue/Saint-Jean"], true)
+  all("uri-reference", ["../livraisons/42", "#fin"], true)
+}
+
+fn test_small_formats() {
+  all("uuid", ["2eb8aa08-aa98-11ea-b4aa-73b441d16380"], true)
+  all("json-pointer", ["/stops/0/city"], true)
+  all("relative-json-pointer", ["1/city", "0#"], true)
+  all("uri-template", ['https://api.example/cities/{city}/stops{?limit}'], true)
+  all("regex", ['^[A-Z]\d[A-Z] ?\d[A-Z]\d$'], true)
+  all("regex", ['(?P<x>a)'], false)
+}

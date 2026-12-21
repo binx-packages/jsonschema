@@ -285,7 +285,8 @@ type Reader {
       return
     }
     if c == 112 or c == 80 {
-      self.property(c == 80, false)
+      self.property(c == 80)
+      self.out.push(self.piece)
       return
     }
     self.char_escape(false)
@@ -313,8 +314,9 @@ type Reader {
     self.i += end + 1
   }
 
-  // \p{...} or \P{...}: a Unicode category or script.
-  var fn property(self, negated: Bool, in_class: Bool) {
+  // \p{...} or \P{...}: a Unicode category or script, left in `piece`.
+  var fn property(self, negated: Bool) {
+    self.piece = ""
     let rest = self.p.slice(self.i, self.p.len())
     let end = rest.find("}") ?? -1
     if not rest.slice(2, rest.len()).starts_with("\{") or end < 0 {
@@ -336,9 +338,8 @@ type Reader {
       return
     }
     let letter = if negated { "P" } else { "p" }
-    self.out.push("\\{letter}\{{name}}")
+    self.piece = "\\{letter}\{{name}}"
     self.i += end + 1
-    self.last = if in_class { self.last } else { LAST_ATOM }
   }
 
   /*
@@ -487,10 +488,6 @@ type Reader {
   */
   var fn class_atom(self) {
     let n = self.p.len()
-    if self.i >= n {
-      self.bad("a [ isn't closed: missing ]")
-      return
-    }
     let c = self.p.byte(self.i)
     if c != 92 {
       let w = width(c)
@@ -517,11 +514,8 @@ type Reader {
       return
     }
     if e == 112 or e == 80 {
-      let before = self.out.len()
-      self.property(e == 80, true)
       self.cp = -1
-      self.piece = if self.out.len() > before { self.out[before] } else { "" }
-      self.out = keep_first(self.out, before)
+      self.property(e == 80)
       return
     }
     if e == 98 {
@@ -635,13 +629,4 @@ private fn hex_value(s: String) -> Int {
     v = v * 16 + d
   }
   v
-}
-
-// The first n items.
-private fn keep_first(xs: List[String], n: Int) -> List[String] {
-  var out: List[String] = []
-  for i in 0..n {
-    out.push(xs[i])
-  }
-  out
 }

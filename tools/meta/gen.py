@@ -56,11 +56,6 @@ fn text(uri: String) -> String? {
   }
   none
 }
-
-// Every metaschema's URI.
-fn uris() -> List[String] {
-  URIS
-}
 """)
 with open(os.path.join(here, "../../jsonschema_meta.bx"), "w") as f:
     f.write("\n".join(out))
