@@ -434,3 +434,35 @@ fn test_a_schema_validates_from_many_processes() -> ! {
 private fn check_in(s: jsonschema.Schema, done: Channel[Bool]) {
   done.send(s.is_valid(value(GOOD)) and not s.is_valid(value(BAD)))
 }
+
+// ================================================================ compilers
+
+fn test_a_compiler_keeps_its_metaschemas() -> ! {
+  let c = jsonschema.compiler(jsonschema.Options())
+  assert_eq(c.metaschemas.len(), 3)
+  let s = c.compile(PROFILE_SCHEMA)
+  assert(s.is_valid(value(GOOD)))
+  let seven = c.compile('{"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"type": "string"}]}')
+  assert(not seven.is_valid(value("[1]")))
+  let wrong = c.compile('{"type": "decimal"}') catch e {
+    assert(e.message.contains("doesn't match its metaschema https://json-schema.org/draft/2020-12/schema"), e.message)
+    s
+  }
+  assert_eq(wrong.draft(), jsonschema.DRAFT2020)
+  let broken = c.compile("\{") catch e {
+    assert(e.message.contains("isn't JSON"), e.message)
+    s
+  }
+  assert_eq(broken.draft(), jsonschema.DRAFT2020)
+
+  // A metaschema it doesn't keep is compiled each time.
+  let meta = '{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://fleet.example/meta", "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true}, "$ref": "https://json-schema.org/draft/2020-12/schema"}'
+  let custom = jsonschema.compiler(jsonschema.Options().with_document("https://fleet.example/meta", meta))
+  let mine = custom.compile('{"$schema": "https://fleet.example/meta", "type": "string"}')
+  assert(mine.is_valid(value("1")))
+
+  // Without metaschema checks it keeps none.
+  let quick = jsonschema.compiler(jsonschema.Options(validate_schema: false))
+  assert_eq(quick.metaschemas.len(), 0)
+  assert_eq(quick.compile('{"type": "decimal"}').draft(), jsonschema.DRAFT2020)
+}

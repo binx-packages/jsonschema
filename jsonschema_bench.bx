@@ -41,6 +41,30 @@ fn bench_compile() -> Int {
   fleet_schema().draft()
 }
 
+// Making a Compiler: the three built-in metaschemas compiled.
+fn bench_compiler() -> Int {
+  let c = jsonschema.compiler(options()) catch {
+    panic("no compiler")
+  }
+  c.metaschemas.len()
+}
+
+// A Compiler made, then the fleet schema compiled 100 times with it.
+fn bench_compiler_compile_x100() -> Int {
+  let c = jsonschema.compiler(options()) catch {
+    panic("no compiler")
+  }
+  let text = fs.read("bench/profile.schema.json") catch ""
+  var n = 0
+  for _i in 0..REPEAT {
+    let s = c.compile(text) catch {
+      panic("the fleet schema doesn't compile")
+    }
+    n += s.draft()
+  }
+  n
+}
+
 // Setup for the profile benchmarks: compiling, reading both profiles.
 fn bench_setup_profile() -> Int {
   let s = profile_schema()

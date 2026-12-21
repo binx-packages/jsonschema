@@ -2653,18 +2653,78 @@ fn compile_value(v: jsonvalue.Value, o: Options) -> Schema! {
   Options.draft): Invalid listing what's wrong.
 */
 fn check_schema(v: jsonvalue.Value, o: Options) -> ! {
+  let uri = metaschema_of(v, o)
+  check_against(v, uri, metaschema(uri, o))?
+}
+
+// The URI of the metaschema a schema names, or the one of Options.draft.
+private fn metaschema_of(v: jsonvalue.Value, o: Options) -> String {
   let named = without_fragment((v.get("$schema") ?? jsonvalue.Null).as_string() ?? "")
-  let uri = if named != "" { named } else { metaschema_uri(o.draft) }
+  if named != "" { named } else { metaschema_uri(o.draft) }
+}
+
+// The metaschema at uri, compiled.
+private fn metaschema(uri: String, o: Options) -> Schema! {
   let doc = load(uri, o)
   var mo = o
   mo.validate_schema = false
   mo.max_documents = METASCHEMA_DOCUMENTS
   mo.base_uri = uri
   mo.assert_format = "never"
-  let m = compile_value(doc, mo)
+  compile_value(doc, mo)
+}
+
+private fn check_against(v: jsonvalue.Value, uri: String, m: Schema) -> ! {
   m.validate(v) catch e {
     return Invalid("jsonschema: the schema doesn't match its metaschema {uri}: {e.message.replace("jsonschema: the value doesn't match the schema: ", "")}", e.fields)
   }
+}
+
+/*
+  Compiles many schemas with the same options. Checking a schema against
+  its metaschema means compiling the metaschema first, which takes most
+  of compile's time; a Compiler compiles the three built-in metaschemas
+  once and keeps them. A schema naming another metaschema still has it
+  compiled each time.
+*/
+type Compiler {
+  options: Options
+  metaschemas: Map[String, Schema]
+
+  // Compiles a schema from JSON text.
+  fn compile(self, text: String) -> Schema! {
+    let v = jsonvalue.parse_with(text, self.options.json) catch e {
+      return Invalid("jsonschema: the schema isn't JSON: {e.message}", e.fields)
+    }
+    self.compile_value(v)
+  }
+
+  // Compiles a schema already parsed.
+  fn compile_value(self, v: jsonvalue.Value) -> Schema! {
+    if not self.options.validate_schema {
+      return compile_value(v, self.options)
+    }
+    let uri = metaschema_of(v, self.options)
+    match self.metaschemas[uri] {
+      some(m) -> check_against(v, uri, m)?
+      none -> check_schema(v, self.options)?
+    }
+    var o = self.options
+    o.validate_schema = false
+    compile_value(v, o)
+  }
+}
+
+// A Compiler with these options (the metaschemas compiled once, here).
+fn compiler(o: Options) -> Compiler! {
+  var metas: Map[String, Schema] = {}
+  if o.validate_schema {
+    for draft in [DRAFT7, DRAFT2019, DRAFT2020] {
+      let uri = metaschema_uri(draft)
+      metas[uri] = metaschema(uri, o)
+    }
+  }
+  Compiler(options: o, metaschemas: metas)
 }
 
 // The most documents a metaschema loads: its vocabularies.
