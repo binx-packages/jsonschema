@@ -2727,6 +2727,16 @@ fn compiler(o: Options) -> Compiler! {
   Compiler(options: o, metaschemas: metas)
 }
 
+// The formats checked here (each draft's list), by name.
+fn format_names() -> List[String] {
+  format.names()
+}
+
+// Whether s is a valid `name` (see format_names); an unknown name is true.
+fn check_format(name: String, s: String) -> Bool {
+  format.check(name, s)
+}
+
 // The most documents a metaschema loads: its vocabularies.
 let METASCHEMA_DOCUMENTS = 64
 

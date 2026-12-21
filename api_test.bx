@@ -466,3 +466,10 @@ fn test_a_compiler_keeps_its_metaschemas() -> ! {
   assert_eq(quick.metaschemas.len(), 0)
   assert_eq(quick.compile('{"type": "decimal"}').draft(), jsonschema.DRAFT2020)
 }
+
+fn test_formats_can_be_checked_alone() {
+  assert(jsonschema.check_format("date-time", "2026-06-24T09:30:00-04:00"))
+  assert(not jsonschema.check_format("ipv4", "514.555.0199.1"))
+  assert(jsonschema.check_format("quebec-phone", "anything"))
+  assert_eq(jsonschema.format_names().len(), 19)
+}
