@@ -1,0 +1,1185 @@
+/*
+  jsonschema_format.bx: the formats JSON Schema names, checked the way
+  their RFCs write them.
+
+    jsonschema_format.check("date-time", "2026-12-17T09:30:00-05:00")   true
+    jsonschema_format.check("ipv4", "192.168.0.256")                    false
+
+  date-time, date, time (RFC 3339, leap seconds included), duration
+  (RFC 3339 appendix A), email and idn-email (RFC 5321 and 6531),
+  hostname and idn-hostname (RFC 1123, IDNA 2008: RFC 5890-5893 and
+  UTS 46's mapping of full stops and full-width forms), ipv4, ipv6, uri,
+  uri-reference, iri, iri-reference (RFC 3986 and 3987), uri-template
+  (RFC 6570), uuid (RFC 4122), json-pointer (RFC 6901),
+  relative-json-pointer, and regex (ECMA-262).
+
+  Contents:
+    - the formats
+    - dates and times
+    - emails
+    - host names, IDNA and Punycode
+    - IP addresses
+    - URIs and IRIs
+    - URI templates
+    - small formats
+    - small helpers
+*/
+
+import jsonschema_ecma as ecma
+import regex
+
+// ================================================================ the formats
+
+// The formats this file checks.
+let NAMES = ["date-time", "date", "time", "duration", "email", "idn-email", "hostname", "idn-hostname", "ipv4", "ipv6", "uri", "uri-reference", "iri", "iri-reference", "uri-template", "uuid", "json-pointer", "relative-json-pointer", "regex"]
+
+fn names() -> List[String] {
+  NAMES
+}
+
+fn known(name: String) -> Bool {
+  for n in NAMES {
+    if n == name {
+      return true
+    }
+  }
+  false
+}
+
+// Whether `s` has the format (true for a format this file doesn't know).
+fn check(name: String, s: String) -> Bool {
+  match name {
+    "date-time" -> date_time(s)
+    "date" -> date(s)
+    "time" -> time(s)
+    "duration" -> duration(s)
+    "email" -> email(s, false)
+    "idn-email" -> email(s, true)
+    "hostname" -> hostname(s)
+    "idn-hostname" -> idn_hostname(s)
+    "ipv4" -> ipv4(s)
+    "ipv6" -> ipv6(s)
+    "uri" -> uri(s, false, false)
+    "uri-reference" -> uri(s, true, false)
+    "iri" -> uri(s, false, true)
+    "iri-reference" -> uri(s, true, true)
+    "uri-template" -> uri_template(s)
+    "uuid" -> uuid(s)
+    "json-pointer" -> json_pointer(s)
+    "relative-json-pointer" -> relative_json_pointer(s)
+    "regex" -> ecma.valid(s)
+    _ -> true
+  }
+}
+
+// ================================================================ dates and times
+
+// 2026-12-17: RFC 3339's full-date.
+fn date(s: String) -> Bool {
+  if s.len() != 10 or s.byte(4) != 45 or s.byte(7) != 45 {
+    return false
+  }
+  let y = number_at(s, 0, 4)
+  let m = number_at(s, 5, 2)
+  let d = number_at(s, 8, 2)
+  y >= 0 and m >= 1 and m <= 12 and d >= 1 and d <= days_in(y, m)
+}
+
+private fn days_in(y: Int, m: Int) -> Int {
+  if m == 2 {
+    return if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) { 29 } else { 28 }
+  }
+  if m == 4 or m == 6 or m == 9 or m == 11 {
+    return 30
+  }
+  31
+}
+
+// 09:30:00.5-05:00: RFC 3339's full-time; 60 seconds only at 23:59 UTC.
+fn time(s: String) -> Bool {
+  if s.len() < 9 or s.byte(2) != 58 or s.byte(5) != 58 {
+    return false
+  }
+  let h = number_at(s, 0, 2)
+  let m = number_at(s, 3, 2)
+  let sec = number_at(s, 6, 2)
+  if h < 0 or h > 23 or m < 0 or m > 59 or sec < 0 or sec > 60 {
+    return false
+  }
+  var i = 8
+  if s.byte(i) == 46 {
+    i += 1
+    let start = i
+    while i < s.len() and is_digit(s.byte(i)) {
+      i += 1
+    }
+    if i == start {
+      return false
+    }
+  }
+  if i >= s.len() {
+    return false
+  }
+  var offset = 0
+  let z = s.byte(i)
+  if z == 90 or z == 122 {
+    if i + 1 != s.len() {
+      return false
+    }
+  } else {
+    if s.len() - i != 6 or z != 43 and z != 45 or s.byte(i + 3) != 58 {
+      return false
+    }
+    let oh = number_at(s, i + 1, 2)
+    let om = number_at(s, i + 4, 2)
+    if oh < 0 or oh > 23 or om < 0 or om > 59 {
+      return false
+    }
+    offset = if z == 43 { oh * 60 + om } else { -(oh * 60 + om) }
+  }
+  if sec == 60 {
+    let utc = ((h * 60 + m - offset) % 1440 + 1440) % 1440
+    return utc == 23 * 60 + 59
+  }
+  true
+}
+
+// date "T" time.
+fn date_time(s: String) -> Bool {
+  if s.len() < 20 {
+    return false
+  }
+  let t = s.byte(10)
+  (t == 84 or t == 116) and date(s.slice(0, 10)) and time(s.slice(11, s.len()))
+}
+
+/*
+  P1Y2M3DT4H5M6S, P2W: RFC 3339 appendix A. The units come in order,
+  each only right after the one before it (P1Y2D isn't a duration).
+*/
+fn duration(s: String) -> Bool {
+  if not s.starts_with("P") or s.len() < 3 {
+    return false
+  }
+  let t = s.find("T") ?? s.len()
+  let date_part = s.slice(1, t)
+  if t < s.len() {
+    let time_part = s.slice(t + 1, s.len())
+    return time_part != "" and units(date_part, "YMD", true) and units(time_part, "HMS", false)
+  }
+  date_part == "" or units(date_part, "YMD", false) or weeks(date_part)
+}
+
+// Numbers each followed by a unit of `order`, in a row with none skipped.
+private fn units(s: String, order: String, empty_ok: Bool) -> Bool {
+  if s == "" {
+    return empty_ok
+  }
+  var i = 0
+  var last = -1
+  while i < s.len() {
+    let start = i
+    while i < s.len() and is_digit(s.byte(i)) {
+      i += 1
+    }
+    if i == start or i >= s.len() {
+      return false
+    }
+    let at = order.find(s.slice(i, i + 1)) ?? -1
+    if at < 0 or last >= 0 and at != last + 1 {
+      return false
+    }
+    last = at
+    i += 1
+  }
+  true
+}
+
+private fn weeks(s: String) -> Bool {
+  s.len() > 1 and s.ends_with("W") and all_digits(s.slice(0, s.len() - 1))
+}
+
+// ================================================================ emails
+
+/*
+  local@domain (RFC 5321): a dot-atom or a quoted string, then a host
+  name or an address literal ([192.0.2.1], [IPv6:2001:db8::1]).
+  International (idn-email): UTF-8 in the local part, an IDN domain.
+*/
+fn email(s: String, international: Bool) -> Bool {
+  let at = last_at(s)
+  if at <= 0 or at == s.len() - 1 {
+    return false
+  }
+  let local = s.slice(0, at)
+  let domain = s.slice(at + 1, s.len())
+  if not local_part(local, international) {
+    return false
+  }
+  if domain.starts_with("[") and domain.ends_with("]") {
+    let inside = domain.slice(1, domain.len() - 1)
+    if inside.lower().starts_with("ipv6:") {
+      return ipv6(inside.slice(5, inside.len()))
+    }
+    return ipv4(inside)
+  }
+  if international {
+    return idn_hostname(domain)
+  }
+  hostname(domain)
+}
+
+private fn last_at(s: String) -> Int {
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == 64 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+private fn local_part(local: String, international: Bool) -> Bool {
+  if local.starts_with("\"") {
+    return quoted_local(local, international)
+  }
+  if local.starts_with(".") or local.ends_with(".") or local.contains("..") {
+    return false
+  }
+  for i in 0..local.len() {
+    let c = local.byte(i)
+    if c >= 128 {
+      if not international {
+        return false
+      }
+    } else if not (is_alnum(c) or c == 46 or "!#$%&'*+-/=?^_`\{|}~".contains(local.slice(i, i + 1))) {
+      return false
+    }
+  }
+  true
+}
+
+// "..." with printable ASCII inside, \ escaping one of them.
+private fn quoted_local(local: String, international: Bool) -> Bool {
+  if local.len() < 2 or not local.ends_with("\"") {
+    return false
+  }
+  var i = 1
+  let end = local.len() - 1
+  while i < end {
+    let c = local.byte(i)
+    if c == 92 {
+      if i + 1 >= end or local.byte(i + 1) < 32 or local.byte(i + 1) > 126 {
+        return false
+      }
+      i += 2
+      continue
+    }
+    if c == 34 or c < 32 or c == 127 or c >= 128 and not international {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// ================================================================ host names, IDNA and Punycode
+
+// An ASCII host name (RFC 1123); xn-- labels must be valid IDNA.
+fn hostname(s: String) -> Bool {
+  if s == "" or s.len() > 253 {
+    return false
+  }
+  for label in s.split(".") {
+    if not ldh_label(label) {
+      return false
+    }
+    if label.lower().starts_with("xn--") {
+      if not a_label(label) {
+        return false
+      }
+    } else if label.len() >= 4 and label.slice(2, 4) == "--" {
+      return false
+    }
+  }
+  true
+}
+
+// Letters, digits and hyphens, 1 to 63 of them, no hyphen at either end.
+private fn ldh_label(label: String) -> Bool {
+  if label == "" or label.len() > 63 or label.starts_with("-") or label.ends_with("-") {
+    return false
+  }
+  for i in 0..label.len() {
+    let c = label.byte(i)
+    if not (is_alnum(c) or c == 45) {
+      return false
+    }
+  }
+  true
+}
+
+// An xn-- label: its Punycode decodes, re-encodes to itself, and is a U-label.
+private fn a_label(label: String) -> Bool {
+  let body = label.slice(4, label.len()).lower()
+  let cps = punycode_decode(body)
+  if cps.len() == 0 or ascii_only(cps) or punycode_encode(cps) != body {
+    return false
+  }
+  u_label(cps) and bidi_ok([cps])
+}
+
+/*
+  An internationalized host name: full stops 。．｡ separate labels,
+  full-width forms become ASCII and U+200B disappears (UTS 46), then each
+  label must be valid IDNA 2008 and the whole name meet the Bidi rule.
+*/
+fn idn_hostname(s: String) -> Bool {
+  if s == "" {
+    return false
+  }
+  var labels: List[List[Int]] = []
+  var current: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let cp = code_point(s, i)
+    i += width(s.byte(i))
+    let mapped = map_char(cp)
+    if mapped == 46 {
+      labels.push(current)
+      current = []
+    } else if mapped >= 0 {
+      current.push(mapped)
+    }
+  }
+  labels.push(current)
+  var total = 0
+  var unicode: List[List[Int]] = []
+  for label in labels {
+    if label.len() == 0 {
+      return false
+    }
+    if ascii_only(label) {
+      let text = String.from_bytes(label) ?? ""
+      if not ldh_label(text) {
+        return false
+      }
+      if text.starts_with("xn--") {
+        if not a_label(text) {
+          return false
+        }
+        unicode.push(punycode_decode(text.slice(4, text.len())))
+      } else {
+        if text.len() >= 4 and text.slice(2, 4) == "--" {
+          return false
+        }
+        unicode.push(label)
+      }
+      total += label.len() + 1
+      continue
+    }
+    if not u_label(label) {
+      return false
+    }
+    let encoded = "xn--" + punycode_encode(label)
+    if encoded.len() > 63 {
+      return false
+    }
+    total += encoded.len() + 1
+    unicode.push(label)
+  }
+  total - 1 <= 253 and bidi_ok(unicode)
+}
+
+// UTS 46 for one character: the full stops, full-width ASCII, lower
+// case ASCII; -1 for a character that disappears (U+200B).
+private fn map_char(cp: Int) -> Int {
+  if cp == 0x3002 or cp == 0xFF0E or cp == 0xFF61 {
+    return 46
+  }
+  if cp >= 0xFF01 and cp <= 0xFF5E {
+    return map_char(cp - 0xFEE0)
+  }
+  if cp >= 65 and cp <= 90 {
+    return cp + 32
+  }
+  if cp == 0x200B {
+    return -1
+  }
+  cp
+}
+
+// IDNA 2008's rules for a U-label (RFC 5891 §5.4 and RFC 5892).
+private fn u_label(cps: List[Int]) -> Bool {
+  let n = cps.len()
+  if cps[0] == 45 or cps[n - 1] == 45 or n >= 4 and cps[2] == 45 and cps[3] == 45 {
+    return false
+  }
+  if is_mark(cps[0]) {
+    return false
+  }
+  for i in 0..n {
+    if not allowed(cps, i) {
+      return false
+    }
+  }
+  true
+}
+
+let PVALID_EXCEPTIONS = [0xDF, 0x3C2, 0x6FD, 0x6FE, 0xF0B, 0x3007]
+let DISALLOWED_EXCEPTIONS = [0x640, 0x7FA, 0x302E, 0x302F, 0x3031, 0x3032, 0x3033, 0x3034, 0x3035, 0x303B]
+
+// Whether the character at i may be in a label where it stands.
+private fn allowed(cps: List[Int], i: Int) -> Bool {
+  let cp = cps[i]
+  if cp < 128 {
+    return is_alnum(cp) and not (cp >= 65 and cp <= 90) or cp == 45
+  }
+  if has(PVALID_EXCEPTIONS, cp) {
+    return true
+  }
+  if has(DISALLOWED_EXCEPTIONS, cp) {
+    return false
+  }
+  if cp == 0xB7 {
+    return i > 0 and i + 1 < cps.len() and cps[i - 1] == 108 and cps[i + 1] == 108
+  }
+  if cp == 0x375 {
+    return i + 1 < cps.len() and greek(cps[i + 1])
+  }
+  if cp == 0x5F3 or cp == 0x5F4 {
+    return i > 0 and hebrew(cps[i - 1])
+  }
+  if cp == 0x30FB {
+    return japanese(cps)
+  }
+  if cp >= 0x660 and cp <= 0x669 {
+    return not any_in(cps, 0x6F0, 0x6F9)
+  }
+  if cp >= 0x6F0 and cp <= 0x6F9 {
+    return not any_in(cps, 0x660, 0x669)
+  }
+  if cp == 0x200D {
+    return i > 0 and virama(cps[i - 1])
+  }
+  if cp == 0x200C {
+    return i > 0 and virama(cps[i - 1]) or joins(cps, i)
+  }
+  pvalid(String.from_bytes(utf8(cp)) ?? "")
+}
+
+// Letters and marks IDNA allows: Ll, Lo, Lm, Mn, Mc and Nd.
+private fn pvalid(one: String) -> Bool {
+  regex.must('^[\p{Ll}\p{Lo}\p{Lm}\p{Mn}\p{Mc}\p{Nd}]$').matches(one)
+}
+
+private fn is_mark(cp: Int) -> Bool {
+  regex.must('^\p{M}$').matches(String.from_bytes(utf8(cp)) ?? "")
+}
+
+private fn greek(cp: Int) -> Bool {
+  cp >= 0x370 and cp <= 0x3FF and cp != 0x37E and cp != 0x387 or cp >= 0x1F00 and cp <= 0x1FFF
+}
+
+private fn hebrew(cp: Int) -> Bool {
+  cp >= 0x591 and cp <= 0x5F4 or cp >= 0xFB1D and cp <= 0xFB4F
+}
+
+// Hiragana, Katakana or Han somewhere in the label (KATAKANA MIDDLE DOT aside).
+private fn japanese(cps: List[Int]) -> Bool {
+  for cp in cps {
+    if cp >= 0x3040 and cp <= 0x309F or cp >= 0x30A0 and cp <= 0x30FF and cp != 0x30FB or cp >= 0x31F0 and cp <= 0x31FF or cp >= 0x3400 and cp <= 0x4DBF or cp >= 0x4E00 and cp <= 0x9FFF or cp >= 0xF900 and cp <= 0xFAFF or cp >= 0x20000 and cp <= 0x3FFFF {
+      return true
+    }
+  }
+  false
+}
+
+// The characters whose canonical combining class is 9 (virama).
+let VIRAMAS = [0x94D, 0x9CD, 0xA4D, 0xACD, 0xB4D, 0xBCD, 0xC4D, 0xCCD, 0xD3B, 0xD3C, 0xD4D, 0xDCA, 0xE3A, 0xEBA, 0xF84, 0x1039, 0x103A, 0x1714, 0x1715, 0x1734, 0x17D2, 0x1A60, 0x1B44, 0x1BAA, 0x1BAB, 0x1BF2, 0x1BF3, 0x2D7F, 0xA806, 0xA82C, 0xA8C4, 0xA953, 0xA9C0, 0xAAF6, 0xABED, 0x10A3F, 0x11046, 0x11070, 0x1107F, 0x110B9, 0x11133, 0x11134, 0x111C0, 0x11235, 0x112EA, 0x1134D, 0x11442, 0x114C2, 0x115BF, 0x1163F, 0x116B6, 0x1172B, 0x11839, 0x1193D, 0x1193E, 0x119E0, 0x11A34, 0x11A47, 0x11A99, 0x11C3F, 0x11D44, 0x11D45, 0x11D97, 0x11F41, 0x11F42]
+
+private fn virama(cp: Int) -> Bool {
+  has(VIRAMAS, cp)
+}
+
+/*
+  ZERO WIDTH NON-JOINER between joining letters: a left- or dual-joining
+  letter before it and a right- or dual-joining one after, transparent
+  marks skipped (RFC 5892 appendix A.1).
+*/
+private fn joins(cps: List[Int], at: Int) -> Bool {
+  var i = at - 1
+  while i >= 0 and joining(cps[i]) == "T" {
+    i -= 1
+  }
+  if i < 0 or joining(cps[i]) != "D" and joining(cps[i]) != "L" {
+    return false
+  }
+  var j = at + 1
+  while j < cps.len() and joining(cps[j]) == "T" {
+    j += 1
+  }
+  j < cps.len() and (joining(cps[j]) == "D" or joining(cps[j]) == "R")
+}
+
+let RIGHT_JOINING = [0x622, 0x623, 0x624, 0x625, 0x627, 0x629, 0x62F, 0x630, 0x631, 0x632, 0x648, 0x671, 0x672, 0x673, 0x675, 0x676, 0x677, 0x6C0, 0x6C3, 0x6C4, 0x6C5, 0x6C6, 0x6C7, 0x6C8, 0x6C9, 0x6CA, 0x6CB, 0x6CD, 0x6CF, 0x6D2, 0x6D3, 0x6D5, 0x6EE, 0x6EF]
+
+// Arabic joining types, roughly: D (dual), R (right), T (transparent), U.
+private fn joining(cp: Int) -> String {
+  if has(RIGHT_JOINING, cp) or cp >= 0x688 and cp <= 0x699 {
+    return "R"
+  }
+  if cp >= 0x620 and cp <= 0x64A and cp != 0x621 and cp != 0x640 or cp >= 0x66E and cp <= 0x6D3 or cp >= 0x6FA and cp <= 0x6FF or cp >= 0x710 and cp <= 0x74F or cp >= 0x7CA and cp <= 0x7EA {
+    return "D"
+  }
+  if is_mark(cp) {
+    return "T"
+  }
+  "U"
+}
+
+// The Bidi classes the rule needs, roughly (RFC 5893).
+private fn bidi(cp: Int) -> String {
+  if cp >= 48 and cp <= 57 or cp >= 0x6F0 and cp <= 0x6F9 {
+    return "EN"
+  }
+  if cp >= 0x660 and cp <= 0x669 or cp >= 0x600 and cp <= 0x605 or cp == 0x66B or cp == 0x66C or cp == 0x6DD {
+    return "AN"
+  }
+  if cp == 45 {
+    return "ES"
+  }
+  if cp == 0x200C or cp == 0x200D {
+    return "BN"
+  }
+  if is_mark(cp) {
+    return "NSM"
+  }
+  if cp >= 0x590 and cp <= 0x5FF or cp >= 0x7C0 and cp <= 0x85F or cp >= 0xFB1D and cp <= 0xFB4F or cp >= 0x10800 and cp <= 0x10FFF or cp >= 0x1E800 and cp <= 0x1EDFF {
+    return "R"
+  }
+  if cp >= 0x600 and cp <= 0x7BF or cp >= 0x860 and cp <= 0x8FF or cp >= 0xFB50 and cp <= 0xFDFF or cp >= 0xFE70 and cp <= 0xFEFF or cp >= 0x1EE00 and cp <= 0x1EEFF {
+    return "AL"
+  }
+  "L"
+}
+
+// The Bidi rule, for a name with a right-to-left label.
+private fn bidi_ok(labels: List[List[Int]]) -> Bool {
+  var rtl = false
+  for label in labels {
+    for cp in label {
+      let b = bidi(cp)
+      if b == "R" or b == "AL" or b == "AN" {
+        rtl = true
+      }
+    }
+  }
+  if not rtl {
+    return true
+  }
+  for label in labels {
+    if not bidi_label(label) {
+      return false
+    }
+  }
+  true
+}
+
+private fn bidi_label(label: List[Int]) -> Bool {
+  let first = bidi(label[0])
+  if first != "L" and first != "R" and first != "AL" {
+    return false
+  }
+  var last = label.len() - 1
+  while last > 0 and bidi(label[last]) == "NSM" {
+    last -= 1
+  }
+  let end = bidi(label[last])
+  if first == "L" {
+    for cp in label {
+      let b = bidi(cp)
+      if b != "L" and b != "EN" and b != "ES" and b != "NSM" and b != "BN" {
+        return false
+      }
+    }
+    return end == "L" or end == "EN"
+  }
+  var en = false
+  var an = false
+  for cp in label {
+    let b = bidi(cp)
+    if b == "L" {
+      return false
+    }
+    en = en or b == "EN"
+    an = an or b == "AN"
+  }
+  not (en and an) and (end == "R" or end == "AL" or end == "EN" or end == "AN")
+}
+
+// Punycode (RFC 3492) parameters.
+let BASE = 36
+let TMIN = 1
+let TMAX = 26
+let SKEW = 38
+let DAMP = 700
+let INITIAL_BIAS = 72
+let INITIAL_N = 128
+
+private fn adapt(delta_in: Int, points: Int, first: Bool) -> Int {
+  var delta = if first { delta_in / DAMP } else { delta_in / 2 }
+  delta += delta / points
+  var k = 0
+  while delta > (BASE - TMIN) * TMAX / 2 {
+    delta = delta / (BASE - TMIN)
+    k += BASE
+  }
+  k + (BASE - TMIN + 1) * delta / (delta + SKEW)
+}
+
+private fn digit_value(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 22
+  }
+  if c >= 97 and c <= 122 {
+    return c - 97
+  }
+  -1
+}
+
+private fn digit_char(d: Int) -> Int {
+  if d < 26 {
+    return d + 97
+  }
+  d + 22
+}
+
+// The code points of a Punycode string (lower case), or [] when it isn't one.
+fn punycode_decode(s: String) -> List[Int] {
+  var out: List[Int] = []
+  var b = -1
+  for i in 0..s.len() {
+    if s.byte(i) == 45 {
+      b = i
+    }
+  }
+  for i in 0..(if b > 0 { b } else { 0 }) {
+    if s.byte(i) >= 128 {
+      return []
+    }
+    out.push(s.byte(i))
+  }
+  var n = INITIAL_N
+  var i = 0
+  var bias = INITIAL_BIAS
+  var at = if b > 0 { b + 1 } else { 0 }
+  while at < s.len() {
+    let old = i
+    var w = 1
+    var k = BASE
+    while true {
+      if at >= s.len() {
+        return []
+      }
+      let d = digit_value(s.byte(at))
+      at += 1
+      if d < 0 or d > (0x7FFFFFFF - i) / w {
+        return []
+      }
+      i += d * w
+      let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias }
+      if d < t {
+        break
+      }
+      w = w * (BASE - t)
+      k += BASE
+    }
+    bias = adapt(i - old, out.len() + 1, old == 0)
+    n += i / (out.len() + 1)
+    i = i % (out.len() + 1)
+    if n > 0x10FFFF or n >= 0xD800 and n <= 0xDFFF {
+      return []
+    }
+    out = insert_at(out, i, n)
+    i += 1
+  }
+  out
+}
+
+// A label's code points as Punycode.
+fn punycode_encode(cps: List[Int]) -> String {
+  var out: List[Int] = []
+  for cp in cps {
+    if cp < 128 {
+      out.push(cp)
+    }
+  }
+  let basic = out.len()
+  var h = basic
+  if basic > 0 {
+    out.push(45)
+  }
+  var n = INITIAL_N
+  var delta = 0
+  var bias = INITIAL_BIAS
+  while h < cps.len() {
+    var m = 0x7FFFFFFF
+    for cp in cps {
+      if cp >= n and cp < m {
+        m = cp
+      }
+    }
+    delta += (m - n) * (h + 1)
+    n = m
+    for cp in cps {
+      if cp < n {
+        delta += 1
+      }
+      if cp == n {
+        var q = delta
+        var k = BASE
+        while true {
+          let t = if k <= bias { TMIN } else if k >= bias + TMAX { TMAX } else { k - bias }
+          if q < t {
+            break
+          }
+          out.push(digit_char(t + (q - t) % (BASE - t)))
+          q = (q - t) / (BASE - t)
+          k += BASE
+        }
+        out.push(digit_char(q))
+        bias = adapt(delta, h + 1, h == basic)
+        delta = 0
+        h += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+  String.from_bytes(out) ?? ""
+}
+
+private fn insert_at(xs: List[Int], at: Int, v: Int) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..xs.len() {
+    if i == at {
+      out.push(v)
+    }
+    out.push(xs[i])
+  }
+  if at >= xs.len() {
+    out.push(v)
+  }
+  out
+}
+
+// ================================================================ IP addresses
+
+// 192.168.0.1: four numbers 0 to 255, no leading zeros.
+fn ipv4(s: String) -> Bool {
+  let parts = s.split(".")
+  if parts.len() != 4 {
+    return false
+  }
+  for p in parts {
+    if p == "" or p.len() > 3 or not all_digits(p) or p.len() > 1 and p.byte(0) == 48 {
+      return false
+    }
+    if (p.to_int() ?? 256) > 255 {
+      return false
+    }
+  }
+  true
+}
+
+// 2001:db8::1, ::ffff:192.0.2.1 (RFC 4291 §2.2).
+fn ipv6(s: String) -> Bool {
+  if s == "" {
+    return false
+  }
+  let double = s.find("::") ?? -1
+  if double >= 0 and (s.slice(double + 1, s.len()).find("::") ?? -1) >= 0 {
+    return false
+  }
+  let head = if double >= 0 { s.slice(0, double) } else { s }
+  let tail = if double >= 0 { s.slice(double + 2, s.len()) } else { "" }
+  let a = groups(head, tail == "" and double < 0)
+  let b = groups(tail, true)
+  if a < 0 or b < 0 {
+    return false
+  }
+  if double >= 0 {
+    return a + b <= 7
+  }
+  a == 8
+}
+
+// How many 16-bit groups, an IPv4 ending counting as two; -1 when malformed.
+private fn groups(s: String, last: Bool) -> Int {
+  if s == "" {
+    return 0
+  }
+  let parts = s.split(":")
+  var count = 0
+  for k in 0..parts.len() {
+    let p = parts[k]
+    if last and k == parts.len() - 1 and p.contains(".") {
+      if not ipv4(p) {
+        return -1
+      }
+      count += 2
+      continue
+    }
+    if p == "" or p.len() > 4 or not all_hex(p) {
+      return -1
+    }
+    count += 1
+  }
+  count
+}
+
+// ================================================================ URIs and IRIs
+
+/*
+  A URI (RFC 3986), or a relative reference too; an IRI (RFC 3987)
+  allows characters past ASCII wherever a URI allows unreserved ones.
+*/
+fn uri(s: String, relative: Bool, international: Bool) -> Bool {
+  var rest = s
+  let hash = rest.find("#") ?? -1
+  if hash >= 0 {
+    if not uri_chars(rest.slice(hash + 1, rest.len()), "/?:@", international) {
+      return false
+    }
+    rest = rest.slice(0, hash)
+  }
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    if not uri_chars(rest.slice(q + 1, rest.len()), "/?:@", international) {
+      return false
+    }
+    rest = rest.slice(0, q)
+  }
+  let colon = rest.find(":") ?? -1
+  let slash = rest.find("/") ?? rest.len()
+  let has_scheme = colon >= 0 and colon < slash
+  if has_scheme and not scheme(rest.slice(0, colon)) {
+    return false
+  }
+  if not has_scheme and not relative {
+    return false
+  }
+  let hier = if has_scheme { rest.slice(colon + 1, rest.len()) } else { rest }
+  if hier.starts_with("//") {
+    let after = hier.slice(2, hier.len())
+    let end = after.find("/") ?? after.len()
+    return authority(after.slice(0, end), international) and uri_chars(after.slice(end, after.len()), "/:@", international)
+  }
+  uri_chars(hier, "/:@", international)
+}
+
+private fn scheme(s: String) -> Bool {
+  if s == "" or not is_alpha(s.byte(0)) {
+    return false
+  }
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    if not (is_alnum(c) or c == 43 or c == 45 or c == 46) {
+      return false
+    }
+  }
+  true
+}
+
+// [userinfo@]host[:port]
+private fn authority(a: String, international: Bool) -> Bool {
+  var host = a
+  let at = a.find("@") ?? -1
+  if at >= 0 {
+    if not uri_chars(a.slice(0, at), ":", international) {
+      return false
+    }
+    host = a.slice(at + 1, a.len())
+  }
+  if host.starts_with("[") {
+    let close = host.find("]") ?? -1
+    if close < 0 {
+      return false
+    }
+    let port_part = host.slice(close + 1, host.len())
+    if port_part != "" and not (port_part.starts_with(":") and all_digits_or_empty(port_part.slice(1, port_part.len()))) {
+      return false
+    }
+    let literal = host.slice(1, close)
+    if literal.starts_with("v") or literal.starts_with("V") {
+      return literal.contains(".") and uri_chars(literal, ":", false)
+    }
+    return ipv6(literal)
+  }
+  let colon = host.find(":") ?? -1
+  if colon >= 0 {
+    if not all_digits_or_empty(host.slice(colon + 1, host.len())) {
+      return false
+    }
+    host = host.slice(0, colon)
+  }
+  uri_chars(host, "", international)
+}
+
+/*
+  Unreserved characters, %XX, sub-delims and the extra ones given; past
+  ASCII only for IRIs.
+*/
+private fn uri_chars(s: String, extra: String, international: Bool) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let c = s.byte(i)
+    if c == 37 {
+      if i + 2 >= s.len() or not is_hex(s.byte(i + 1)) or not is_hex(s.byte(i + 2)) {
+        return false
+      }
+      i += 3
+      continue
+    }
+    if c >= 128 {
+      if not international {
+        return false
+      }
+      i += width(c)
+      continue
+    }
+    let ch = s.slice(i, i + 1)
+    if not (is_alnum(c) or "-._~!$&'()*+,;=".contains(ch) or extra.contains(ch)) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// ================================================================ URI templates
+
+// RFC 6570: literals and {expressions}, with operators and modifiers.
+fn uri_template(s: String) -> Bool {
+  var i = 0
+  while i < s.len() {
+    let c = s.byte(i)
+    if c == 123 {
+      let close = s.slice(i, s.len()).find("}") ?? -1
+      if close < 0 or not expression(s.slice(i + 1, i + close)) {
+        return false
+      }
+      i += close + 1
+      continue
+    }
+    if c == 37 {
+      if i + 2 >= s.len() or not is_hex(s.byte(i + 1)) or not is_hex(s.byte(i + 2)) {
+        return false
+      }
+      i += 3
+      continue
+    }
+    if c <= 32 or c == 127 or c == 34 or c == 60 or c == 62 or c == 92 or c == 94 or c == 96 or c == 124 or c == 125 {
+      return false
+    }
+    i += width(c)
+  }
+  true
+}
+
+private fn expression(e: String) -> Bool {
+  var body = e
+  if body != "" and "+#./;?&".contains(body.slice(0, 1)) {
+    body = body.slice(1, body.len())
+  }
+  if body == "" {
+    return false
+  }
+  for spec in body.split(",") {
+    if not varspec(spec) {
+      return false
+    }
+  }
+  true
+}
+
+private fn varspec(spec: String) -> Bool {
+  var name = spec
+  if spec.ends_with("*") {
+    name = spec.slice(0, spec.len() - 1)
+  } else {
+    let colon = spec.find(":") ?? -1
+    if colon >= 0 {
+      let max = spec.slice(colon + 1, spec.len())
+      if max == "" or max.len() > 4 or not all_digits(max) or max.byte(0) == 48 {
+        return false
+      }
+      name = spec.slice(0, colon)
+    }
+  }
+  if name == "" or name.starts_with(".") or name.ends_with(".") or name.contains("..") {
+    return false
+  }
+  var i = 0
+  while i < name.len() {
+    let c = name.byte(i)
+    if c == 37 {
+      if i + 2 >= name.len() or not is_hex(name.byte(i + 1)) or not is_hex(name.byte(i + 2)) {
+        return false
+      }
+      i += 3
+      continue
+    }
+    if not (is_alnum(c) or c == 95 or c == 46) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// ================================================================ small formats
+
+// 8-4-4-4-12 hexadecimal digits.
+fn uuid(s: String) -> Bool {
+  if s.len() != 36 {
+    return false
+  }
+  for i in 0..36 {
+    let c = s.byte(i)
+    let dash = i == 8 or i == 13 or i == 18 or i == 23
+    if dash and c != 45 or not dash and not is_hex(c) {
+      return false
+    }
+  }
+  true
+}
+
+// "" or "/a/b~1c": '~' only as ~0 or ~1.
+fn json_pointer(s: String) -> Bool {
+  if s != "" and not s.starts_with("/") {
+    return false
+  }
+  for i in 0..s.len() {
+    if s.byte(i) == 126 and (i + 1 >= s.len() or s.byte(i + 1) != 48 and s.byte(i + 1) != 49) {
+      return false
+    }
+  }
+  true
+}
+
+// "0/a", "2#": a number of steps up, then a pointer or '#'.
+fn relative_json_pointer(s: String) -> Bool {
+  var i = 0
+  while i < s.len() and is_digit(s.byte(i)) {
+    i += 1
+  }
+  if i == 0 or i > 1 and s.byte(0) == 48 {
+    return false
+  }
+  let rest = s.slice(i, s.len())
+  rest == "#" or json_pointer(rest)
+}
+
+// ================================================================ small helpers
+
+private fn is_digit(c: Int) -> Bool {
+  c >= 48 and c <= 57
+}
+
+private fn is_alpha(c: Int) -> Bool {
+  c >= 65 and c <= 90 or c >= 97 and c <= 122
+}
+
+private fn is_alnum(c: Int) -> Bool {
+  is_digit(c) or is_alpha(c)
+}
+
+private fn is_hex(c: Int) -> Bool {
+  is_digit(c) or c >= 65 and c <= 70 or c >= 97 and c <= 102
+}
+
+private fn all_digits(s: String) -> Bool {
+  for i in 0..s.len() {
+    if not is_digit(s.byte(i)) {
+      return false
+    }
+  }
+  s != ""
+}
+
+private fn all_digits_or_empty(s: String) -> Bool {
+  s == "" or all_digits(s)
+}
+
+private fn all_hex(s: String) -> Bool {
+  for i in 0..s.len() {
+    if not is_hex(s.byte(i)) {
+      return false
+    }
+  }
+  true
+}
+
+// The number written in `count` ASCII digits at i, or -1.
+private fn number_at(s: String, i: Int, count: Int) -> Int {
+  var n = 0
+  for k in i..i + count {
+    if not is_digit(s.byte(k)) {
+      return -1
+    }
+    n = n * 10 + s.byte(k) - 48
+  }
+  n
+}
+
+private fn has(xs: List[Int], v: Int) -> Bool {
+  for x in xs {
+    if x == v {
+      return true
+    }
+  }
+  false
+}
+
+private fn any_in(cps: List[Int], low: Int, high: Int) -> Bool {
+  for cp in cps {
+    if cp >= low and cp <= high {
+      return true
+    }
+  }
+  false
+}
+
+private fn ascii_only(cps: List[Int]) -> Bool {
+  for cp in cps {
+    if cp >= 128 {
+      return false
+    }
+  }
+  true
+}
+
+private fn width(c: Int) -> Int {
+  ecma.width(c)
+}
+
+private fn code_point(s: String, i: Int) -> Int {
+  ecma.code_point(s, i)
+}
+
+// A code point's UTF-8 bytes.
+private fn utf8(cp: Int) -> List[Int] {
+  if cp < 0x80 {
+    return [cp]
+  }
+  if cp < 0x800 {
+    return [0xC0 | (cp >> 6), 0x80 | (cp & 0x3F)]
+  }
+  if cp < 0x10000 {
+    return [0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)]
+  }
+  [0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)]
+}

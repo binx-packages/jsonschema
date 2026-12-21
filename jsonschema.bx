@@ -1,0 +1,2374 @@
+/*
+  jsonschema: JSON Schema validation, drafts 2020-12, 2019-09 and 7.
+
+    import jsonschema
+    import jsonvalue
+
+    let schema = jsonschema.compile('{"type": "object", "required": ["city"]}')?
+    let profile = jsonvalue.parse('{"city": "Montreal"}')?
+    print(schema.is_valid(profile))            // true
+    schema.validate(profile)?                  // Invalid, listing each error
+
+  A schema is compiled once (its references resolved, its patterns and
+  formats prepared) and then validates any number of values. Errors carry
+  where in the value they are (a JSON Pointer), which keyword failed (its
+  path through the schema, and its absolute URI) and a message, in the
+  specification's flag, basic and detailed output formats.
+
+  Contents:
+    - drafts, vocabularies and settings
+    - errors and output
+    - compiling
+    - URIs
+    - finding schemas: the scan
+    - resolving references
+    - compiled schemas: nodes
+    - validating
+    - keywords: numbers, strings, arrays, objects
+    - content and formats
+    - output formats
+    - small helpers
+*/
+
+import base64
+import jsonschema_ecma as ecma
+import jsonschema_format as format
+import jsonschema_meta as meta
+import jsonvalue
+import regex
+
+// ================================================================ drafts, vocabularies and settings
+
+// The drafts, as `Options.draft` and `Schema.draft()` give them.
+let DRAFT7 = 7
+let DRAFT2019 = 2019
+let DRAFT2020 = 2020
+
+// The vocabularies, as bits.
+let CORE = 1
+let APPLICATOR = 2
+let UNEVALUATED = 4
+let VALIDATION = 8
+let METADATA = 16
+let FORMAT_ANNOTATION = 32
+let FORMAT_ASSERTION = 64
+let CONTENT = 128
+
+// What a draft's own metaschema turns on.
+let STANDARD = 191
+
+// The JSON types, as bits.
+let T_NULL = 1
+let T_BOOLEAN = 2
+let T_OBJECT = 4
+let T_ARRAY = 8
+let T_NUMBER = 16
+let T_STRING = 32
+let T_INTEGER = 64
+
+// Marks that "type" is there, even naming no known type.
+let T_SET = 128
+
+// What a pattern turns into: a test for strings.
+type Matcher {
+  test: fn(String) -> Bool
+}
+
+// How patterns are compiled; Options.patterns replaces the built-in one.
+type PatternEngine {
+  compile: fn(String) -> Matcher!
+}
+
+// Where schemas the schema refers to come from: their text by URI.
+type Loader {
+  load: fn(String) -> String!
+}
+
+// A format of your own: whether a value has it.
+type Format {
+  check: fn(jsonvalue.Value) -> Bool
+}
+
+/*
+  Every setting, with its default. Build with only what changes:
+  Options(draft: jsonschema.DRAFT7, assert_format: "always").
+*/
+type Options {
+  // The draft of a schema without "$schema": DRAFT2020, DRAFT2019 or DRAFT7.
+  draft: Int = 2020
+
+  // The URI of the schema itself, for its relative references and "$id"s.
+  base_uri: String = "json-schema:///"
+
+  // "format": "auto" checks it in draft 7, and in 2019-09 and 2020-12
+  // only when the metaschema turns on the format-assertion vocabulary
+  // (otherwise it's an annotation, as the specification says); "always"
+  // checks it in every draft; "never" never does.
+  assert_format: String = "auto"
+
+  // A format nobody knows: "ignore" it, or refuse the schema ("error")
+  // when the format would be checked.
+  unknown_formats: String = "ignore"
+
+  // Your own formats, by name; they also replace built-in ones.
+  formats: Map[String, Format] = {}
+
+  // Check "contentEncoding" (base64), "contentMediaType" (application/json)
+  // and "contentSchema" instead of keeping them as annotations.
+  assert_content: Bool = false
+
+  // A pattern RE2 can't run (lookaround, backreferences): "error" refuses
+  // the schema; "ignore" lets the keyword pass every value.
+  unsupported_patterns: String = "error"
+
+  // Compiles "pattern" and "patternProperties"; none: ECMA-262 through
+  // the regex package.
+  patterns: PatternEngine? = none
+
+  // Schemas by URI, as text (a remote "$ref", a custom metaschema).
+  documents: Map[String, String] = {}
+
+  // Called for a URI that is neither built in nor in `documents`;
+  // none: such a reference fails the compilation.
+  loader: Loader? = none
+
+  // Check the schema against its metaschema before compiling it.
+  validate_schema: Bool = true
+
+  // Schemas inside each other (through "$ref" too) at most this deep
+  // while validating: deeper fails, as an endless "$ref" loop does.
+  max_depth: Int = 400
+
+  // At most this many documents loaded through references.
+  max_documents: Int = 200
+
+  // is_valid stops at the first failure (true), or looks at everything.
+  short_circuit: Bool = true
+
+  // How the JSON of compile() and validate_text() is read.
+  json: jsonvalue.Options = jsonvalue.Options()
+
+  fn with_loader(self, f: fn(String) -> String!) -> Options {
+    var o = self
+    o.loader = Loader(f)
+    o
+  }
+
+  fn with_patterns(self, f: fn(String) -> Matcher!) -> Options {
+    var o = self
+    o.patterns = PatternEngine(f)
+    o
+  }
+
+  fn with_format(self, name: String, f: fn(jsonvalue.Value) -> Bool) -> Options {
+    var o = self
+    o.formats[name] = Format(f)
+    o
+  }
+
+  fn with_document(self, uri: String, text: String) -> Options {
+    var o = self
+    o.documents[uri] = text
+    o
+  }
+}
+
+// ================================================================ errors and output
+
+/*
+  An output unit, as the specification's output section names it: where
+  in the value (instance_location), which keyword through the schema
+  (keyword_location, and absolute_keyword_location, its URI), why
+  (error), and the units underneath (errors).
+*/
+type Unit {
+  valid: Bool = false
+  keyword_location: String
+  absolute_keyword_location: String
+  instance_location: String
+  error: String
+  errors: List[Unit] = []
+}
+
+// ================================================================ URIs
+
+// A URI reference's parts (RFC 3986 §3), for resolving one against another.
+type Uri {
+  scheme: String = ""
+  has_scheme: Bool = false
+  authority: String = ""
+  has_authority: Bool = false
+  path: String = ""
+  query: String = ""
+  has_query: Bool = false
+  fragment: String = ""
+  has_fragment: Bool = false
+}
+
+private fn parse_uri(s: String) -> Uri {
+  var u = Uri()
+  var rest = s
+  let hash = rest.find("#") ?? -1
+  if hash >= 0 {
+    u.fragment = rest.slice(hash + 1, rest.len())
+    u.has_fragment = true
+    rest = rest.slice(0, hash)
+  }
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    u.query = rest.slice(q + 1, rest.len())
+    u.has_query = true
+    rest = rest.slice(0, q)
+  }
+  let colon = scheme_end(rest)
+  if colon > 0 {
+    u.scheme = rest.slice(0, colon)
+    u.has_scheme = true
+    rest = rest.slice(colon + 1, rest.len())
+  }
+  if rest.starts_with("//") {
+    let after = rest.slice(2, rest.len())
+    let slash = after.find("/") ?? after.len()
+    u.authority = after.slice(0, slash)
+    u.has_authority = true
+    rest = after.slice(slash, after.len())
+  }
+  u.path = rest
+  u
+}
+
+// Where a scheme's ':' is, or -1 when the text starts with no scheme.
+private fn scheme_end(s: String) -> Int {
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    if c == 58 {
+      return if i > 0 { i } else { -1 }
+    }
+    let letter = c >= 65 and c <= 90 or c >= 97 and c <= 122
+    if not (letter or i > 0 and (c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46)) {
+      return -1
+    }
+  }
+  -1
+}
+
+private fn uri_text(u: Uri) -> String {
+  var parts: List[String] = []
+  if u.has_scheme {
+    parts.push(u.scheme)
+    parts.push(":")
+  }
+  if u.has_authority {
+    parts.push("//")
+    parts.push(u.authority)
+  }
+  parts.push(u.path)
+  if u.has_query {
+    parts.push("?")
+    parts.push(u.query)
+  }
+  if u.has_fragment {
+    parts.push("#")
+    parts.push(u.fragment)
+  }
+  parts.join("")
+}
+
+// `r` resolved against `base` (RFC 3986 §5.2).
+fn resolve_uri(base: String, r: String) -> String {
+  let b = parse_uri(base)
+  var t = parse_uri(r)
+  if t.has_scheme {
+    t.path = remove_dots(t.path)
+    return uri_text(t)
+  }
+  t.scheme = b.scheme
+  t.has_scheme = b.has_scheme
+  if t.has_authority {
+    t.path = remove_dots(t.path)
+    return uri_text(t)
+  }
+  t.authority = b.authority
+  t.has_authority = b.has_authority
+  if t.path == "" {
+    t.path = b.path
+    if not t.has_query {
+      t.query = b.query
+      t.has_query = b.has_query
+    }
+    return uri_text(t)
+  }
+  if t.path.starts_with("/") {
+    t.path = remove_dots(t.path)
+    return uri_text(t)
+  }
+  t.path = remove_dots(merge_paths(b, t.path))
+  uri_text(t)
+}
+
+private fn merge_paths(b: Uri, path: String) -> String {
+  if b.has_authority and b.path == "" {
+    return "/" + path
+  }
+  let slash = last_slash(b.path)
+  if slash < 0 {
+    return path
+  }
+  b.path.slice(0, slash + 1) + path
+}
+
+private fn last_slash(s: String) -> Int {
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == 47 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+// RFC 3986 §5.2.4: "/a/b/../c/./d" is "/a/c/d".
+private fn remove_dots(path: String) -> String {
+  if not path.contains(".") {
+    return path
+  }
+  let absolute = path.starts_with("/")
+  let pieces = path.split("/")
+  var out: List[String] = []
+  for i in 0..pieces.len() {
+    let p = pieces[i]
+    let last = i == pieces.len() - 1
+    if p == "." or p == ".." {
+      if p == ".." and out.len() > (if absolute { 1 } else { 0 }) {
+        out = drop_last(out)
+      }
+      if last {
+        out.push("")
+      }
+    } else {
+      out.push(p)
+    }
+  }
+  let joined = out.join("/")
+  if absolute and not joined.starts_with("/") {
+    return "/" + joined
+  }
+  joined
+}
+
+private fn drop_last(xs: List[String]) -> List[String] {
+  var out: List[String] = []
+  for i in 0..xs.len() - 1 {
+    out.push(xs[i])
+  }
+  out
+}
+
+// The URI without its fragment, and the fragment.
+private fn without_fragment(uri: String) -> String {
+  let hash = uri.find("#") ?? -1
+  if hash < 0 {
+    return uri
+  }
+  uri.slice(0, hash)
+}
+
+private fn fragment_of(uri: String) -> String {
+  let hash = uri.find("#") ?? -1
+  if hash < 0 {
+    return ""
+  }
+  uri.slice(hash + 1, uri.len())
+}
+
+// %XX sequences turned back into the bytes they stand for.
+private fn percent_decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  var bytes: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let c = s.byte(i)
+    if c == 37 and i + 2 < s.len() and hex_digit(s.byte(i + 1)) >= 0 and hex_digit(s.byte(i + 2)) >= 0 {
+      bytes.push(hex_digit(s.byte(i + 1)) * 16 + hex_digit(s.byte(i + 2)))
+      i += 3
+    } else {
+      bytes.push(c)
+      i += 1
+    }
+  }
+  String.from_bytes(bytes) ?? s
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}
+
+// ================================================================ finding schemas: the scan
+
+// A schema found in a document, before it's compiled.
+type Info {
+  doc: String
+  ptr: String
+  value: jsonvalue.Value
+  base: String
+  draft: Int
+  vocab: Int
+  res: Int
+  abs: String
+  root: Bool
+}
+
+// A schema resource: a document's root, or a schema with "$id".
+type Resource {
+  uri: String
+  node: Int
+  dynamic: Map[String, Int] = {}
+  recursive: Bool = false
+}
+
+// A place still to visit.
+type Place {
+  doc: String
+  ptr: String
+  value: jsonvalue.Value
+  base: String
+  draft: Int
+  vocab: Int
+  res: Int
+  res_ptr: String
+}
+
+// Everything the scan found: each schema, each "$id" and anchor.
+type Scan {
+  infos: List[Info] = []
+  index: Map[String, Int] = {}
+  ids: Map[String, Int] = {}
+  anchors: Map[String, Int] = {}
+  resources: List[Resource] = []
+  missing: List[String] = []
+  problems: List[String] = []
+}
+
+// The documents known so far: each by URI, and the draft it defaults to.
+type Docs {
+  values: Map[String, jsonvalue.Value] = {}
+  drafts: Map[String, Int] = {}
+  order: List[String] = []
+}
+
+// A draft and the vocabularies on, as "$schema" decides them.
+type Dialect {
+  draft: Int
+  vocab: Int
+}
+
+// Keywords whose value is one schema, a list of them, or a map of them.
+private fn single_keywords(draft: Int) -> List[String] {
+  if draft == DRAFT7 {
+    return ["additionalItems", "additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items"]
+  }
+  if draft == DRAFT2019 {
+    return ["additionalItems", "additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items", "unevaluatedItems", "unevaluatedProperties", "contentSchema"]
+  }
+  ["additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items", "unevaluatedItems", "unevaluatedProperties", "contentSchema"]
+}
+
+private fn list_keywords(draft: Int) -> List[String] {
+  if draft == DRAFT2020 {
+    return ["allOf", "anyOf", "oneOf", "prefixItems"]
+  }
+  ["allOf", "anyOf", "oneOf", "items"]
+}
+
+private fn map_keywords(draft: Int) -> List[String] {
+  if draft == DRAFT7 {
+    return ["properties", "patternProperties", "definitions", "dependencies"]
+  }
+  ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]
+}
+
+// Visits every schema of every document, and the extra places.
+private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
+  var sc = Scan()
+  var queue: List[Place] = []
+  for uri in docs.order {
+    let d = docs.drafts[uri] ?? DRAFT2020
+    queue.push(Place(uri, "", docs.values[uri] ?? jsonvalue.Null, uri, d, STANDARD, -1, ""))
+  }
+  for p in extra {
+    queue.push(p)
+  }
+  var head = 0
+  while head < queue.len() {
+    let p = queue[head]
+    head += 1
+    let key = p.doc + "#" + p.ptr
+    if sc.index.has(key) {
+      continue
+    }
+    let idx = sc.infos.len()
+    sc.index[key] = idx
+    var base = p.base
+    var dialect = Dialect(p.draft, p.vocab)
+    var res = p.res
+    var res_ptr = p.res_ptr
+    var root = false
+    let fields = p.value.as_object() ?? jsonvalue.Fields()
+    match fields.get("$schema") {
+      some(s) -> dialect = dialect_of(s.as_string() ?? "", dialect, docs, 0)
+      none -> {}
+    }
+    if dialect.vocab < 0 {
+      sc.problems.push(dialect_problem(fields))
+      dialect = Dialect(dialect.draft, STANDARD)
+    }
+    if dialect.draft < 0 {
+      sc.missing.push(without_fragment((fields.get("$schema") ?? jsonvalue.Null).as_string() ?? ""))
+      dialect = Dialect(p.draft, p.vocab)
+    }
+    let draft = dialect.draft
+    let ref_only = draft == DRAFT7 and fields.find("$ref") >= 0
+    let id = if ref_only { "" } else { (fields.get("$id") ?? jsonvalue.Null).as_string() ?? "" }
+    if draft == DRAFT7 and id.starts_with("#") {
+      sc.anchors[resolve_uri(base, id)] = idx
+    } else if id != "" {
+      base = without_fragment(resolve_uri(base, id))
+      root = true
+    }
+    if p.ptr == "" and p.res < 0 {
+      root = true
+      sc.ids[p.doc] = sc.ids[p.doc] ?? idx
+    }
+    if root {
+      res = sc.resources.len()
+      res_ptr = ""
+      sc.resources.push(Resource(uri: base, node: idx))
+      sc.ids[base] = sc.ids[base] ?? idx
+    }
+    if draft >= DRAFT2019 {
+      let anchor = (fields.get("$anchor") ?? jsonvalue.Null).as_string() ?? ""
+      if anchor != "" {
+        sc.anchors[base + "#" + anchor] = idx
+      }
+    }
+    if draft == DRAFT2020 {
+      let dynamic = (fields.get("$dynamicAnchor") ?? jsonvalue.Null).as_string() ?? ""
+      if dynamic != "" {
+        sc.anchors[base + "#" + dynamic] = sc.anchors[base + "#" + dynamic] ?? idx
+        var r = sc.resources[res]
+        r.dynamic[dynamic] = idx
+        sc.resources[res] = r
+      }
+    }
+    if draft == DRAFT2019 and root and (((fields.get("$recursiveAnchor") ?? jsonvalue.Null).as_bool() ?? false)) {
+      var r = sc.resources[res]
+      r.recursive = true
+      sc.resources[res] = r
+    }
+    let uri = if res >= 0 { sc.resources[res].uri } else { base }
+    sc.infos.push(Info(p.doc, p.ptr, p.value, base, draft, dialect.vocab, res, uri + "#" + res_ptr, root))
+    if ref_only {
+      continue
+    }
+    let child = Place(p.doc, p.ptr, jsonvalue.Null, base, draft, dialect.vocab, res, res_ptr)
+    for kw in single_keywords(draft) {
+      match fields.get(kw) {
+        some(v) -> if v.is_object() or v.is_bool() {
+          queue.push(at_place(child, [kw], v))
+        }
+        none -> {}
+      }
+    }
+    for kw in list_keywords(draft) {
+      let items = (fields.get(kw) ?? jsonvalue.Null).as_array() ?? []
+      for i in 0..items.len() {
+        queue.push(at_place(child, [kw, "{i}"], items[i]))
+      }
+    }
+    for kw in map_keywords(draft) {
+      let members = (fields.get(kw) ?? jsonvalue.Null).as_object() ?? jsonvalue.Fields()
+      for i in 0..members.len() {
+        let v = members.value(i)
+        if v.is_object() or v.is_bool() {
+          queue.push(at_place(child, [kw, members.name(i)], v))
+        }
+      }
+    }
+  }
+  sc
+}
+
+// The place under `p` at these tokens.
+private fn at_place(p: Place, tokens: List[String], v: jsonvalue.Value) -> Place {
+  let more = jsonvalue.pointer_of(tokens)
+  Place(p.doc, p.ptr + more, v, p.base, p.draft, p.vocab, p.res, p.res_ptr + more)
+}
+
+private fn dialect_problem(fields: jsonvalue.Fields) -> String {
+  "the metaschema {(fields.get("$schema") ?? jsonvalue.Null).as_string() ?? ""} requires a vocabulary this package doesn't know"
+}
+
+/*
+  The draft and vocabularies "$schema" names. A metaschema of your own
+  (loaded like any document) gives its "$vocabulary"; vocab -1 means it
+  requires an unknown vocabulary, draft -1 that it isn't loaded yet.
+*/
+private fn dialect_of(uri: String, current: Dialect, docs: Docs, depth: Int) -> Dialect {
+  let u = without_fragment(uri)
+  let known = known_draft(u)
+  if known > 0 {
+    return Dialect(known, STANDARD)
+  }
+  let doc = docs.values[u] ?? jsonvalue.Null
+  if not doc.is_object() {
+    return Dialect(-1, current.vocab)
+  }
+  let own = (doc.get("$schema") ?? jsonvalue.Null).as_string() ?? ""
+  var draft = known_draft(without_fragment(own))
+  if draft < 0 {
+    draft = if own != "" and depth < 8 { dialect_of(own, current, docs, depth + 1).draft } else { current.draft }
+  }
+  match doc.get("$vocabulary") {
+    some(v) -> Dialect(draft, vocabularies(v, draft))
+    none -> Dialect(draft, STANDARD)
+  }
+}
+
+private fn known_draft(u: String) -> Int {
+  if u == "https://json-schema.org/draft/2020-12/schema" or u == "http://json-schema.org/draft/2020-12/schema" {
+    return DRAFT2020
+  }
+  if u == "https://json-schema.org/draft/2019-09/schema" or u == "http://json-schema.org/draft/2019-09/schema" {
+    return DRAFT2019
+  }
+  if u == "http://json-schema.org/draft-07/schema" or u == "https://json-schema.org/draft-07/schema" {
+    return DRAFT7
+  }
+  -1
+}
+
+// The bits of a "$vocabulary" object; -1 when a required one is unknown.
+private fn vocabularies(v: jsonvalue.Value, draft: Int) -> Int {
+  let f = v.as_object() ?? jsonvalue.Fields()
+  var bits = CORE
+  for i in 0..f.len() {
+    let b = vocabulary_bit(f.name(i), draft)
+    if b == 0 and (f.value(i).as_bool() ?? false) {
+      return -1
+    }
+    bits = bits | b
+  }
+  bits
+}
+
+private fn vocabulary_bit(uri: String, draft: Int) -> Int {
+  let prefix = if draft == DRAFT2019 { "https://json-schema.org/draft/2019-09/vocab/" } else { "https://json-schema.org/draft/2020-12/vocab/" }
+  if not uri.starts_with(prefix) {
+    return 0
+  }
+  match uri.slice(prefix.len(), uri.len()) {
+    "core" -> CORE
+    "applicator" -> if draft == DRAFT2019 { APPLICATOR | UNEVALUATED } else { APPLICATOR }
+    "unevaluated" -> UNEVALUATED
+    "validation" -> VALIDATION
+    "meta-data" -> METADATA
+    "format-annotation" -> FORMAT_ANNOTATION
+    "format" -> FORMAT_ANNOTATION
+    "format-assertion" -> FORMAT_ASSERTION
+    "content" -> CONTENT
+    _ -> 0
+  }
+}
+
+// ================================================================ resolving references
+
+// Where a reference leads: a node, or what to load or visit first.
+type Target {
+  node: Int = -1
+  doc: String = ""
+  place: List[Place] = []
+  problem: String = ""
+}
+
+// The node an absolute URI (with its fragment) names.
+private fn find_target(sc: Scan, uri: String) -> Target {
+  let doc_uri = without_fragment(uri)
+  let raw = fragment_of(uri)
+  let frag = percent_decode(raw)
+  let root = sc.ids[doc_uri] ?? -1
+  if frag != "" and not frag.starts_with("/") {
+    let a = sc.anchors[doc_uri + "#" + raw] ?? -1
+    if a >= 0 {
+      return Target(node: a)
+    }
+    if root >= 0 {
+      return Target(problem: "the reference {uri} names an anchor that isn't there")
+    }
+    return Target(doc: doc_uri)
+  }
+  if root < 0 {
+    return Target(doc: doc_uri)
+  }
+  if frag == "" {
+    return Target(node: root)
+  }
+  let r = sc.infos[root]
+  let known = sc.index[r.doc + "#" + r.ptr + frag] ?? -1
+  if known >= 0 {
+    return Target(node: known)
+  }
+  let tokens = jsonvalue.pointer_parts(frag) ?? []
+  var here = r.value
+  var base = r.base
+  for i in 0..tokens.len() {
+    let next = step_into(here, tokens[i])
+    match next {
+      some(v) -> here = v
+      none -> return Target(problem: "the reference {uri} leads nowhere: nothing is at {frag}")
+    }
+    let id = (here.get("$id") ?? jsonvalue.Null).as_string() ?? ""
+    if i < tokens.len() - 1 and id != "" and not id.starts_with("#") {
+      base = without_fragment(resolve_uri(base, id))
+    }
+  }
+  Target(place: [Place(r.doc, r.ptr + frag, here, base, r.draft, r.vocab, r.res, frag)])
+}
+
+// One step of a JSON Pointer.
+private fn step_into(v: jsonvalue.Value, token: String) -> jsonvalue.Value? {
+  if v.is_array() {
+    let i = token.to_int() ?? -1
+    return v.at(i)
+  }
+  v.get(token)
+}
+
+// The references a schema makes, as absolute URIs, with their keywords.
+private fn references(info: Info) -> List[String] {
+  var out: List[String] = []
+  let f = info.value.as_object() ?? jsonvalue.Fields()
+  var kws = ["$ref"]
+  if info.draft == DRAFT2020 {
+    kws.push("$dynamicRef")
+  }
+  if info.draft == DRAFT2019 {
+    kws.push("$recursiveRef")
+  }
+  for kw in kws {
+    match f.get(kw) {
+      some(v) -> match v {
+        Str(s) -> out.push(resolve_uri(info.base, s))
+        _ -> {}
+      }
+      none -> {}
+    }
+  }
+  out
+}
+
+// What compiling needs: every schema found, in every document loaded.
+type Prepared {
+  sc: Scan
+  docs: Docs
+}
+
+/*
+  Loads and scans until every reference leads to a schema: a reference
+  to a document not yet known loads it (built in, Options.documents, or
+  the loader), one to a place no scan reached visits it.
+*/
+private fn prepare(root: jsonvalue.Value, o: Options) -> Prepared! {
+  var docs = Docs()
+  let base = without_fragment(o.base_uri)
+  docs.values[base] = root
+  docs.drafts[base] = o.draft
+  docs.order.push(base)
+  var extra: List[Place] = []
+  var loads = 0
+  while true {
+    let sc = scan_all(docs, extra)
+    if sc.problems.len() > 0 {
+      fail_schema(sc.problems[0], base)?
+    }
+    var wanted: Map[String, Int] = {}
+    for m in sc.missing {
+      wanted[m] = o.draft
+    }
+    var more = 0
+    for info in sc.infos {
+      for uri in references(info) {
+        let t = find_target(sc, uri)
+        if t.problem != "" {
+          fail_schema(t.problem, info.abs)?
+        }
+        if t.doc != "" {
+          wanted[t.doc] = info.draft
+        }
+        for p in t.place {
+          extra.push(p)
+          more += 1
+        }
+      }
+    }
+    if wanted.len() == 0 and more == 0 {
+      return Prepared(sc, docs)
+    }
+    for uri in wanted.keys() {
+      if docs.values.has(uri) or loads >= o.max_documents {
+        fail_schema("the schema at {uri} can't be loaded: {if loads >= o.max_documents { "more than {o.max_documents} documents" } else { "its URI names no schema" }}", base)?
+      }
+      docs.values[uri] = load(uri, o)
+      docs.drafts[uri] = wanted[uri] ?? o.draft
+      docs.order.push(uri)
+      loads += 1
+    }
+  }
+}
+
+private fn fail_schema(why: String, location: String) -> ! {
+  Invalid("jsonschema: {why}", {"schema": location})
+}
+
+// A document by URI: a built-in metaschema, Options.documents, or the loader.
+private fn load(uri: String, o: Options) -> jsonvalue.Value! {
+  let builtin = meta.text(uri) ?? meta.text(uri.replace("https://json-schema.org/draft-07", "http://json-schema.org/draft-07")) ?? ""
+  if builtin != "" {
+    return jsonvalue.parse(builtin)
+  }
+  let text = o.documents[uri] ?? ""
+  if text != "" {
+    return parse_document(uri, text, o)
+  }
+  match o.loader {
+    some(l) -> {
+      let f = l.load
+      let got = f(uri) catch e {
+        return Invalid("jsonschema: the schema at {uri} can't be loaded: {e.message}", {"schema": uri})
+      }
+      parse_document(uri, got, o)
+    }
+    none -> NotFound("jsonschema: no schema at {uri}: give it in Options.documents, or set a loader")
+  }
+}
+
+private fn parse_document(uri: String, text: String, o: Options) -> jsonvalue.Value! {
+  jsonvalue.parse_with(text, o.json) catch e {
+    return Invalid("jsonschema: the schema at {uri} isn't JSON: {e.message}", {"schema": uri})
+  }
+}
+
+// ================================================================ compiled schemas: nodes
+
+// What a node is: a schema object, `true` or `false`.
+let SCHEMA = 0
+let ALWAYS = 1
+let NEVER = 2
+
+type PatternProperty {
+  source: String
+  matchers: List[Matcher]
+  node: Int
+}
+
+// "dependentRequired", "dependentSchemas" or draft 7's "dependencies".
+type Dependency {
+  keyword: String
+  name: String
+  required: List[String]
+  node: Int
+}
+
+// One schema, compiled: subschemas are node numbers, absent keywords -1 or empty.
+type Node {
+  kind: Int = 0
+  abs: String = ""
+  resource: Int = -1
+  res: Int = 0
+  draft: Int = 2020
+  ref: Int = -1
+  dynamic_ref: Int = -1
+  dynamic_name: String = ""
+  recursive_ref: Int = -1
+  all_of: List[Int] = []
+  any_of: List[Int] = []
+  one_of: List[Int] = []
+  not_schema: Int = -1
+  if_schema: Int = -1
+  then_schema: Int = -1
+  else_schema: Int = -1
+  dependencies: List[Dependency] = []
+  prefix: List[Int] = []
+  prefix_keyword: String = "prefixItems"
+  items: Int = -1
+  items_keyword: String = "items"
+  contains: Int = -1
+  min_contains: Int = 1
+  max_contains: Int = -1
+  prop_names: List[String] = []
+  prop_nodes: List[Int] = []
+  prop_index: Map[String, Int] = {}
+  pattern_props: List[PatternProperty] = []
+  additional: Int = -1
+  property_names: Int = -1
+  unevaluated_items: Int = -1
+  unevaluated_props: Int = -1
+  types: Int = 0
+  has_const: Bool = false
+  const_value: jsonvalue.Value = jsonvalue.Null
+  has_enum: Bool = false
+  enum_values: List[jsonvalue.Value] = []
+  multiple_of: String = ""
+  maximum: String = ""
+  exclusive_maximum: String = ""
+  minimum: String = ""
+  exclusive_minimum: String = ""
+  max_length: Int = -1
+  min_length: Int = -1
+  pattern: List[Matcher] = []
+  pattern_source: String = ""
+  max_items: Int = -1
+  min_items: Int = -1
+  unique: Bool = false
+  max_props: Int = -1
+  min_props: Int = -1
+  required: List[String] = []
+  format: String = ""
+  format_custom: List[Format] = []
+  format_builtin: Bool = false
+  content_encoding: String = ""
+  content_media: String = ""
+  content_schema: Int = -1
+}
+
+// The node of the subschema at these tokens under `info`, or -1.
+private fn sub(sc: Scan, info: Info, tokens: List[String]) -> Int {
+  sc.index[info.doc + "#" + info.ptr + jsonvalue.pointer_of(tokens)] ?? -1
+}
+
+private fn subs(sc: Scan, info: Info, kw: String, count: Int) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..count {
+    out.push(sub(sc, info, [kw, "{i}"]))
+  }
+  out
+}
+
+// A keyword's value as a whole number, or -1.
+private fn count_of(f: jsonvalue.Fields, kw: String) -> Int {
+  let v = f.get(kw) ?? jsonvalue.Null
+  if not v.is_integer() {
+    return -1
+  }
+  v.as_int() ?? -1
+}
+
+private fn number_of(f: jsonvalue.Fields, kw: String) -> String {
+  (f.get(kw) ?? jsonvalue.Null).number_text() ?? ""
+}
+
+private fn strings_of(v: jsonvalue.Value) -> List[String] {
+  var out: List[String] = []
+  for item in v.items() {
+    match item {
+      Str(s) -> out.push(s)
+      _ -> {}
+    }
+  }
+  out
+}
+
+private fn type_bit(name: String) -> Int {
+  match name {
+    "null" -> T_NULL
+    "boolean" -> T_BOOLEAN
+    "object" -> T_OBJECT
+    "array" -> T_ARRAY
+    "number" -> T_NUMBER
+    "string" -> T_STRING
+    "integer" -> T_INTEGER
+    _ -> 0
+  }
+}
+
+// Compiles the schema found at node `i`.
+private fn compile_node(p: Prepared, i: Int, o: Options) -> Node! {
+  let sc = p.sc
+  let info = sc.infos[i]
+  var n = Node(abs: info.abs, draft: info.draft, resource: if info.root { info.res } else { -1 }, res: info.res)
+  let f = match info.value {
+    Bool(b) -> {
+      n.kind = if b { ALWAYS } else { NEVER }
+      return n
+    }
+    Obj(fields) -> fields
+    _ -> return Invalid("jsonschema: {info.abs} isn't a schema: a schema is an object or a boolean", {"schema": info.abs})
+  }
+  let draft = info.draft
+  let vocab = info.vocab
+  match f.get("$ref") {
+    some(r) -> n.ref = find_target(sc, resolve_uri(info.base, r.as_string() ?? "")).node
+    none -> {}
+  }
+  if draft == DRAFT7 and n.ref >= 0 {
+    return n
+  }
+  if draft == DRAFT2020 {
+    match f.get("$dynamicRef") {
+      some(r) -> {
+        let uri = resolve_uri(info.base, r.as_string() ?? "")
+        n.dynamic_ref = find_target(sc, uri).node
+        let name = fragment_of(uri)
+        let target = sc.infos[n.dynamic_ref].value
+        if ((target.get("$dynamicAnchor") ?? jsonvalue.Null).as_string() ?? "") == name {
+          n.dynamic_name = name
+        }
+      }
+      none -> {}
+    }
+  }
+  if draft == DRAFT2019 {
+    match f.get("$recursiveRef") {
+      some(r) -> n.recursive_ref = find_target(sc, resolve_uri(info.base, r.as_string() ?? "")).node
+      none -> {}
+    }
+  }
+  if vocab & APPLICATOR != 0 {
+    n = compile_applicators(n, sc, info, f)
+    n = compile_patterns(n, sc, info, f, o)?
+  }
+  if vocab & UNEVALUATED != 0 and draft >= DRAFT2019 {
+    n.unevaluated_items = sub(sc, info, ["unevaluatedItems"])
+    n.unevaluated_props = sub(sc, info, ["unevaluatedProperties"])
+  }
+  if vocab & VALIDATION != 0 {
+    n = compile_validation(n, f, draft)
+    match f.get("pattern") {
+      some(src) -> match src {
+        Str(s) -> {
+          n.pattern = matcher(s, o)?
+          n.pattern_source = s
+        }
+        _ -> {}
+      }
+      none -> {}
+    }
+  }
+  if vocab & (FORMAT_ANNOTATION | FORMAT_ASSERTION) != 0 {
+    n = compile_format(n, f, draft, vocab, o)?
+  }
+  if vocab & CONTENT != 0 and o.assert_content {
+    n.content_encoding = (f.get("contentEncoding") ?? jsonvalue.Null).as_string() ?? ""
+    n.content_media = (f.get("contentMediaType") ?? jsonvalue.Null).as_string() ?? ""
+    n.content_schema = sub(sc, info, ["contentSchema"])
+  }
+  n
+}
+
+private fn compile_applicators(node: Node, sc: Scan, info: Info, f: jsonvalue.Fields) -> Node {
+  var n = node
+  let draft = info.draft
+  n.all_of = subs(sc, info, "allOf", (f.get("allOf") ?? jsonvalue.Null).items().len())
+  n.any_of = subs(sc, info, "anyOf", (f.get("anyOf") ?? jsonvalue.Null).items().len())
+  n.one_of = subs(sc, info, "oneOf", (f.get("oneOf") ?? jsonvalue.Null).items().len())
+  n.not_schema = sub(sc, info, ["not"])
+  n.if_schema = sub(sc, info, ["if"])
+  n.then_schema = sub(sc, info, ["then"])
+  n.else_schema = sub(sc, info, ["else"])
+  let items = f.get("items") ?? jsonvalue.Null
+  if draft == DRAFT2020 {
+    n.prefix = subs(sc, info, "prefixItems", (f.get("prefixItems") ?? jsonvalue.Null).items().len())
+    n.items = sub(sc, info, ["items"])
+  } else if items.is_array() {
+    n.prefix = subs(sc, info, "items", items.len())
+    n.prefix_keyword = "items"
+    n.items = sub(sc, info, ["additionalItems"])
+    n.items_keyword = "additionalItems"
+  } else {
+    n.items = sub(sc, info, ["items"])
+  }
+  n.contains = sub(sc, info, ["contains"])
+  let props = (f.get("properties") ?? jsonvalue.Null).as_object() ?? jsonvalue.Fields()
+  for k in 0..props.len() {
+    let name = props.name(k)
+    let at = sub(sc, info, ["properties", name])
+    if at >= 0 {
+      n.prop_index[name] = n.prop_names.len()
+      n.prop_names.push(name)
+      n.prop_nodes.push(at)
+    }
+  }
+  n.additional = sub(sc, info, ["additionalProperties"])
+  n.property_names = sub(sc, info, ["propertyNames"])
+  var kws = ["dependencies"]
+  if draft >= DRAFT2019 {
+    kws.push("dependentSchemas")
+  }
+  for kw in kws {
+    let deps = (f.get(kw) ?? jsonvalue.Null).as_object() ?? jsonvalue.Fields()
+    for k in 0..deps.len() {
+      let at = sub(sc, info, [kw, deps.name(k)])
+      if at >= 0 {
+        n.dependencies.push(Dependency(kw, deps.name(k), [], at))
+      } else if deps.value(k).is_array() {
+        n.dependencies.push(Dependency(kw, deps.name(k), strings_of(deps.value(k)), -1))
+      }
+    }
+  }
+  n
+}
+
+private fn compile_patterns(node: Node, sc: Scan, info: Info, f: jsonvalue.Fields, o: Options) -> Node! {
+  var n = node
+  let pats = (f.get("patternProperties") ?? jsonvalue.Null).as_object() ?? jsonvalue.Fields()
+  for k in 0..pats.len() {
+    let at = sub(sc, info, ["patternProperties", pats.name(k)])
+    if at >= 0 {
+      n.pattern_props.push(PatternProperty(pats.name(k), matcher(pats.name(k), o), at))
+    }
+  }
+  n
+}
+
+private fn compile_validation(node: Node, f: jsonvalue.Fields, draft: Int) -> Node {
+  var n = node
+  match f.get("type") {
+    some(t) -> match t {
+      Str(s) -> n.types = type_bit(s) | T_SET
+      Arr(list) -> for item in list {
+        n.types = n.types | type_bit(item.as_string() ?? "") | T_SET
+      }
+      _ -> {}
+    }
+    none -> {}
+  }
+  match f.get("const") {
+    some(c) -> {
+      n.has_const = true
+      n.const_value = c
+    }
+    none -> {}
+  }
+  match f.get("enum") {
+    some(e) -> if e.is_array() {
+      n.has_enum = true
+      n.enum_values = e.items()
+    }
+    none -> {}
+  }
+  n.multiple_of = number_of(f, "multipleOf")
+  n.maximum = number_of(f, "maximum")
+  n.exclusive_maximum = number_of(f, "exclusiveMaximum")
+  n.minimum = number_of(f, "minimum")
+  n.exclusive_minimum = number_of(f, "exclusiveMinimum")
+  n.max_length = count_of(f, "maxLength")
+  n.min_length = count_of(f, "minLength")
+  n.max_items = count_of(f, "maxItems")
+  n.min_items = count_of(f, "minItems")
+  n.unique = (f.get("uniqueItems") ?? jsonvalue.Null).as_bool() ?? false
+  n.max_props = count_of(f, "maxProperties")
+  n.min_props = count_of(f, "minProperties")
+  n.required = strings_of(f.get("required") ?? jsonvalue.Null)
+  if draft >= DRAFT2019 {
+    let min = count_of(f, "minContains")
+    if min >= 0 {
+      n.min_contains = min
+    }
+    n.max_contains = count_of(f, "maxContains")
+    let deps = (f.get("dependentRequired") ?? jsonvalue.Null).as_object() ?? jsonvalue.Fields()
+    for k in 0..deps.len() {
+      n.dependencies.push(Dependency("dependentRequired", deps.name(k), strings_of(deps.value(k)), -1))
+    }
+  }
+  n
+}
+
+private fn compile_format(node: Node, f: jsonvalue.Fields, draft: Int, vocab: Int, o: Options) -> Node! {
+  var n = node
+  let name = (f.get("format") ?? jsonvalue.Null).as_string() ?? ""
+  let checked = match o.assert_format {
+    "always" -> true
+    "never" -> false
+    _ -> draft == DRAFT7 or vocab & FORMAT_ASSERTION != 0
+  }
+  if name == "" or not checked {
+    return n
+  }
+  n.format = name
+  match o.formats[name] {
+    some(c) -> n.format_custom = [c]
+    none -> {
+      n.format_builtin = format.known(name)
+      if not n.format_builtin and o.unknown_formats == "error" {
+        return Invalid("jsonschema: the format {name} is unknown", {"format": name})
+      }
+    }
+  }
+  n
+}
+
+/*
+  A pattern's matcher: Options.patterns' engine, or ECMA-262 through the
+  regex package. Empty when an unsupported pattern is to be ignored.
+*/
+private fn matcher(src: String, o: Options) -> List[Matcher]! {
+  match o.patterns {
+    some(engine) -> {
+      let c = engine.compile
+      return [c(src)]
+    }
+    none -> {}
+  }
+  let t = ecma.translate(src)
+  if not t.valid {
+    return Invalid("jsonschema: the pattern {src} isn't ECMA-262: {t.reason}", {"pattern": src})
+  }
+  var why = t.reason
+  if t.supported {
+    match regex.compile(t.pattern) {
+      ok(re) -> return [Matcher(fn(s: String) => re.matches(s))]
+      err(e) -> why = e.message
+    }
+  }
+  if o.unsupported_patterns == "ignore" {
+    return []
+  }
+  Invalid("jsonschema: the pattern {src} can't be run: {why}", {"pattern": src})
+}
+
+// ================================================================ validating
+
+// Where validation is: what it collects, the dynamic scope, the paths.
+type Cx {
+  detail: Bool = false
+  all: Bool = false
+  scope: List[Int] = []
+  depth: Int = 0
+  kpath: String = ""
+  ipath: String = ""
+}
+
+/*
+  A subschema's result: valid or not, its errors (when collecting them),
+  and what it evaluated, for unevaluatedProperties and unevaluatedItems:
+  property names, how many items from the start, every item, or some.
+*/
+type Out {
+  valid: Bool = true
+  units: List[Unit] = []
+  props: Map[String, Bool] = {}
+  all_props: Bool = false
+  items: Int = 0
+  all_items: Bool = false
+  item_at: Map[Int, Bool] = {}
+
+  // Adds what a valid subschema evaluated.
+  var fn take(self, o: Out) {
+    for k in o.props.keys() {
+      self.props[k] = true
+    }
+    for k in o.item_at.keys() {
+      self.item_at[k] = true
+    }
+    if o.all_props {
+      self.all_props = true
+    }
+    if o.all_items {
+      self.all_items = true
+    }
+    if o.items > self.items {
+      self.items = o.items
+    }
+  }
+
+  // Adds a part of the same schema: its validity, errors and evaluations.
+  var fn add(self, o: Out) {
+    if not o.valid {
+      self.valid = false
+      for u in o.units {
+        self.units.push(u)
+      }
+    }
+    self.take(o)
+  }
+
+  // A keyword failed: its unit when collecting errors.
+  var fn fail(self, cx: Cx, n: Node, kw: String, why: String, under: List[Unit]) {
+    self.valid = false
+    if cx.detail {
+      self.units.push(Unit(keyword_location: cx.kpath + "/" + kw, absolute_keyword_location: n.abs + "/" + kw, instance_location: cx.ipath, error: why, errors: under))
+    }
+  }
+
+  // A subschema applied in place ($ref, then, else...): its failure is the keyword's.
+  var fn through(self, r: Out, cx: Cx, n: Node, kw: String, why: String) {
+    if r.valid {
+      self.take(r)
+      return
+    }
+    self.fail(cx, n, kw, why, r.units)
+  }
+}
+
+// Stop at the first failure?
+private fn stop(o: Out, cx: Cx) -> Bool {
+  not o.valid and not cx.detail and not cx.all
+}
+
+// Into a keyword holding a schema: "/not".
+private fn into(cx: Cx, kw: String) -> Cx {
+  if not cx.detail {
+    return cx
+  }
+  var c = cx
+  c.kpath = cx.kpath + "/" + kw
+  c
+}
+
+// Into the k-th schema of a keyword: "/allOf/2".
+private fn into_nth(cx: Cx, kw: String, k: Int) -> Cx {
+  if not cx.detail {
+    return cx
+  }
+  var c = cx
+  c.kpath = "{cx.kpath}/{kw}/{k}"
+  c
+}
+
+// Into an item of the value: keyword path and value path both move.
+private fn into_item(cx: Cx, kpath: String, k: Int) -> Cx {
+  if not cx.detail {
+    return cx
+  }
+  var c = cx
+  c.kpath = cx.kpath + kpath
+  c.ipath = "{cx.ipath}/{k}"
+  c
+}
+
+// Into a member of the value.
+private fn into_member(cx: Cx, kpath: String, name: String) -> Cx {
+  if not cx.detail {
+    return cx
+  }
+  var c = cx
+  c.kpath = cx.kpath + kpath
+  c.ipath = cx.ipath + "/" + jsonvalue.escape_pointer(name)
+  c
+}
+
+// Without collecting errors (for "if", whose failure is no error).
+private fn quiet(cx: Cx) -> Cx {
+  if not cx.detail {
+    return cx
+  }
+  var c = cx
+  c.detail = false
+  c
+}
+
+// Validates `v` against node `i`.
+private fn eval(s: Schema, i: Int, v: jsonvalue.Value, cx: Cx) -> Out {
+  let n = s.nodes[i]
+  if n.kind == ALWAYS {
+    return Out()
+  }
+  var out = Out()
+  if n.kind == NEVER {
+    out.valid = false
+    if cx.detail {
+      out.units.push(Unit(keyword_location: cx.kpath, absolute_keyword_location: n.abs, instance_location: cx.ipath, error: "no value is allowed here: the schema is false"))
+    }
+    return out
+  }
+  if cx.depth >= s.max_depth {
+    out.fail(cx, n, "", "the schemas nest deeper than {s.max_depth}: a $ref loop?", [])
+    return out
+  }
+  var c = cx
+  c.depth = cx.depth + 1
+  if c.scope.len() == 0 or c.scope[c.scope.len() - 1] != n.res {
+    c.scope.push(n.res)
+  }
+  if n.ref >= 0 {
+    out.through(eval(s, n.ref, v, into(c, "$ref")), c, n, "$ref", "doesn't match the schema $ref names")
+  }
+  if n.dynamic_ref >= 0 {
+    out.through(eval(s, dynamic_target(s, n, c), v, into(c, "$dynamicRef")), c, n, "$dynamicRef", "doesn't match the schema $dynamicRef names")
+  }
+  if n.recursive_ref >= 0 {
+    out.through(eval(s, recursive_target(s, n, c), v, into(c, "$recursiveRef")), c, n, "$recursiveRef", "doesn't match the schema $recursiveRef names")
+  }
+  if stop(out, c) {
+    return out
+  }
+  out.add(combinators(s, n, v, c))
+  if stop(out, c) {
+    return out
+  }
+  out.add(assertions(s, n, v, c))
+  if stop(out, c) {
+    return out
+  }
+  match v {
+    Number(t) -> out.add(number_keywords(n, t, c))
+    Str(text) -> out.add(string_keywords(s, n, text, c))
+    Arr(list) -> out.add(array_keywords(s, n, list, c))
+    Obj(f) -> out.add(object_keywords(s, n, f, c))
+    _ -> {}
+  }
+  if stop(out, c) {
+    return out
+  }
+  if n.unevaluated_items >= 0 or n.unevaluated_props >= 0 {
+    out = unevaluated(s, n, v, c, out)
+  }
+  out
+}
+
+// The schema a $dynamicRef leads to: the outermost resource of the
+// dynamic scope with that $dynamicAnchor, when the static target has it.
+private fn dynamic_target(s: Schema, n: Node, c: Cx) -> Int {
+  if n.dynamic_name == "" {
+    return n.dynamic_ref
+  }
+  for r in c.scope {
+    match s.resources[r].dynamic[n.dynamic_name] {
+      some(x) -> return x
+      none -> {}
+    }
+  }
+  n.dynamic_ref
+}
+
+// The schema a $recursiveRef leads to: with "$recursiveAnchor": true on
+// its target, the outermost such resource of the dynamic scope.
+private fn recursive_target(s: Schema, n: Node, c: Cx) -> Int {
+  let target = s.nodes[n.recursive_ref]
+  if target.resource < 0 or not s.resources[target.resource].recursive {
+    return n.recursive_ref
+  }
+  for r in c.scope {
+    if s.resources[r].recursive {
+      return s.resources[r].node
+    }
+  }
+  n.recursive_ref
+}
+
+// allOf, anyOf, oneOf, not, if/then/else and the dependencies.
+private fn combinators(s: Schema, n: Node, v: jsonvalue.Value, c: Cx) -> Out {
+  var out = Out()
+  if n.all_of.len() > 0 {
+    var under: List[Unit] = []
+    var failed = 0
+    for k in 0..n.all_of.len() {
+      let r = eval(s, n.all_of[k], v, into_nth(c, "allOf", k))
+      if r.valid {
+        out.take(r)
+      } else {
+        failed += 1
+        under = joined(under, r.units)
+        if stop(r, c) {
+          break
+        }
+      }
+    }
+    if failed > 0 {
+      out.fail(c, n, "allOf", "doesn't match {failed} of the {n.all_of.len()} schemas of allOf", under)
+      if stop(out, c) {
+        return out
+      }
+    }
+  }
+  if n.any_of.len() > 0 {
+    var under: List[Unit] = []
+    var matched = false
+    for k in 0..n.any_of.len() {
+      let r = eval(s, n.any_of[k], v, into_nth(c, "anyOf", k))
+      if r.valid {
+        matched = true
+        out.take(r)
+        if not s.track {
+          break
+        }
+      } else if c.detail {
+        under = joined(under, r.units)
+      }
+    }
+    if not matched {
+      out.fail(c, n, "anyOf", "doesn't match any schema of anyOf", under)
+      if stop(out, c) {
+        return out
+      }
+    }
+  }
+  if n.one_of.len() > 0 {
+    var under: List[Unit] = []
+    var matched: List[String] = []
+    var first = Out()
+    for k in 0..n.one_of.len() {
+      let r = eval(s, n.one_of[k], v, into_nth(c, "oneOf", k))
+      if r.valid {
+        matched.push("{k}")
+        first = r
+        if matched.len() > 1 {
+          break
+        }
+      } else if c.detail {
+        under = joined(under, r.units)
+      }
+    }
+    if matched.len() == 1 {
+      out.take(first)
+    } else if matched.len() == 0 {
+      out.fail(c, n, "oneOf", "doesn't match any schema of oneOf", under)
+    } else {
+      out.fail(c, n, "oneOf", "matches schemas {matched.join(" and ")} of oneOf, but must match only one", [])
+    }
+    if stop(out, c) {
+      return out
+    }
+  }
+  if n.not_schema >= 0 {
+    let r = eval(s, n.not_schema, v, quiet(into(c, "not")))
+    if r.valid {
+      out.fail(c, n, "not", "must not match the schema of not", [])
+      if stop(out, c) {
+        return out
+      }
+    }
+  }
+  if n.if_schema >= 0 {
+    let r = eval(s, n.if_schema, v, quiet(into(c, "if")))
+    if r.valid {
+      out.take(r)
+      if n.then_schema >= 0 {
+        out.through(eval(s, n.then_schema, v, into(c, "then")), c, n, "then", "matches if, but not then")
+      }
+    } else if n.else_schema >= 0 {
+      out.through(eval(s, n.else_schema, v, into(c, "else")), c, n, "else", "doesn't match if, nor else")
+    }
+    if stop(out, c) {
+      return out
+    }
+  }
+  if n.dependencies.len() > 0 {
+    match v {
+      Obj(f) -> out.add(dependencies(s, n, v, f, c))
+      _ -> {}
+    }
+  }
+  out
+}
+
+private fn dependencies(s: Schema, n: Node, v: jsonvalue.Value, f: jsonvalue.Fields, c: Cx) -> Out {
+  var out = Out()
+  for d in n.dependencies {
+    if f.find(d.name) < 0 {
+      continue
+    }
+    if d.node >= 0 {
+      let kw = d.keyword + "/" + jsonvalue.escape_pointer(d.name)
+      out.through(eval(s, d.node, v, into(c, kw)), c, n, kw, "has {d.name}, so it must match the schema {d.keyword} gives for it")
+    } else {
+      var missing: List[String] = []
+      for r in d.required {
+        if f.find(r) < 0 {
+          missing.push(r)
+        }
+      }
+      if missing.len() > 0 {
+        out.fail(c, n, d.keyword + "/" + jsonvalue.escape_pointer(d.name), "has {d.name}, so it needs {missing.join(", ")} too", [])
+      }
+    }
+    if stop(out, c) {
+      return out
+    }
+  }
+  out
+}
+
+private fn joined(a: List[Unit], b: List[Unit]) -> List[Unit] {
+  var out = a
+  for u in b {
+    out.push(u)
+  }
+  out
+}
+
+// type, const, enum, format and content: the keywords for any value.
+private fn assertions(s: Schema, n: Node, v: jsonvalue.Value, c: Cx) -> Out {
+  var out = Out()
+  if n.types != 0 and not type_matches(n.types, v) {
+    out.fail(c, n, "type", "must be {type_names(n.types)}, not {kind_of(v)}", [])
+  }
+  if n.has_const and not jsonvalue.equal(v, n.const_value) {
+    out.fail(c, n, "const", "must be {short(n.const_value.encode())}", [])
+  }
+  if n.has_enum and not in_list(n.enum_values, v) {
+    out.fail(c, n, "enum", "must be one of {short(jsonvalue.array(n.enum_values).encode())}", [])
+  }
+  if n.format != "" {
+    let ok = if n.format_custom.len() > 0 {
+      let check = n.format_custom[0].check
+      check(v)
+    } else {
+      match v {
+        Str(text) -> not n.format_builtin or format.check(n.format, text)
+        _ -> true
+      }
+    }
+    if not ok {
+      out.fail(c, n, "format", "isn't a valid {n.format}", [])
+    }
+  }
+  if n.content_encoding != "" or n.content_media != "" {
+    match v {
+      Str(text) -> out.add(content(s, n, text, c))
+      _ -> {}
+    }
+  }
+  out
+}
+
+private fn type_matches(types: Int, v: jsonvalue.Value) -> Bool {
+  match v {
+    Null -> types & T_NULL != 0
+    Bool(_) -> types & T_BOOLEAN != 0
+    Number(_) -> types & T_NUMBER != 0 or types & T_INTEGER != 0 and v.is_integer()
+    Str(_) -> types & T_STRING != 0
+    Arr(_) -> types & T_ARRAY != 0
+    Obj(_) -> types & T_OBJECT != 0
+  }
+}
+
+private fn type_names(types: Int) -> String {
+  var names: List[String] = []
+  let all = ["null", "boolean", "object", "array", "number", "string", "integer"]
+  for k in 0..all.len() {
+    if types & (1 << k) != 0 {
+      names.push(all[k])
+    }
+  }
+  if names.len() == 0 {
+    return "of a known type"
+  }
+  names.join(" or ")
+}
+
+// A value's type, "integer" for a whole number.
+private fn kind_of(v: jsonvalue.Value) -> String {
+  if v.is_integer() {
+    return "integer"
+  }
+  v.kind()
+}
+
+private fn in_list(values: List[jsonvalue.Value], v: jsonvalue.Value) -> Bool {
+  for x in values {
+    if jsonvalue.equal(x, v) {
+      return true
+    }
+  }
+  false
+}
+
+// Text cut for a message.
+private fn short(text: String) -> String {
+  if text.len() <= 80 {
+    return text
+  }
+  var end = 77
+  while end > 0 and text.byte(end) & 0xC0 == 0x80 {
+    end -= 1
+  }
+  text.slice(0, end) + "..."
+}
+
+// ================================================================ keywords: numbers, strings, arrays, objects
+
+private fn number_keywords(n: Node, t: String, c: Cx) -> Out {
+  var out = Out()
+  if n.multiple_of != "" and not multiple_of(t, n.multiple_of) {
+    out.fail(c, n, "multipleOf", "must be a multiple of {n.multiple_of}, not {t}", [])
+  }
+  if n.maximum != "" and jsonvalue.compare_numbers(t, n.maximum) > 0 {
+    out.fail(c, n, "maximum", "must be at most {n.maximum}, not {t}", [])
+  }
+  if n.exclusive_maximum != "" and jsonvalue.compare_numbers(t, n.exclusive_maximum) >= 0 {
+    out.fail(c, n, "exclusiveMaximum", "must be less than {n.exclusive_maximum}, not {t}", [])
+  }
+  if n.minimum != "" and jsonvalue.compare_numbers(t, n.minimum) < 0 {
+    out.fail(c, n, "minimum", "must be at least {n.minimum}, not {t}", [])
+  }
+  if n.exclusive_minimum != "" and jsonvalue.compare_numbers(t, n.exclusive_minimum) <= 0 {
+    out.fail(c, n, "exclusiveMinimum", "must be more than {n.exclusive_minimum}, not {t}", [])
+  }
+  out
+}
+
+private fn string_keywords(s: Schema, n: Node, text: String, c: Cx) -> Out {
+  var out = Out()
+  if n.max_length >= 0 or n.min_length >= 0 {
+    let length = code_points(text)
+    if n.max_length >= 0 and length > n.max_length {
+      out.fail(c, n, "maxLength", "must be at most {n.max_length} characters long, not {length}", [])
+    }
+    if n.min_length >= 0 and length < n.min_length {
+      out.fail(c, n, "minLength", "must be at least {n.min_length} characters long, not {length}", [])
+    }
+  }
+  if n.pattern.len() > 0 {
+    let test = n.pattern[0].test
+    if not test(text) {
+      out.fail(c, n, "pattern", "doesn't match the pattern {n.pattern_source}", [])
+    }
+  }
+  let _ = s
+  out
+}
+
+// How many characters (code points): the bytes that don't continue one.
+private fn code_points(text: String) -> Int {
+  var count = 0
+  for i in 0..text.len() {
+    if text.byte(i) & 0xC0 != 0x80 {
+      count += 1
+    }
+  }
+  count
+}
+
+private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx) -> Out {
+  var out = Out()
+  let len = list.len()
+  if n.max_items >= 0 and len > n.max_items {
+    out.fail(c, n, "maxItems", "must have at most {n.max_items} items, not {len}", [])
+  }
+  if n.min_items >= 0 and len < n.min_items {
+    out.fail(c, n, "minItems", "must have at least {n.min_items} items, not {len}", [])
+  }
+  if n.unique {
+    let dup = duplicate(list)
+    if dup != "" {
+      out.fail(c, n, "uniqueItems", "items {dup} are equal, but must be unique", [])
+    }
+  }
+  if stop(out, c) {
+    return out
+  }
+  let prefixed = if len < n.prefix.len() { len } else { n.prefix.len() }
+  if prefixed > 0 {
+    var under: List[Unit] = []
+    var bad: List[String] = []
+    for k in 0..prefixed {
+      let r = eval(s, n.prefix[k], list[k], into_item(c, "/{n.prefix_keyword}/{k}", k))
+      if not r.valid {
+        bad.push("{k}")
+        under = joined(under, r.units)
+        if stop(r, c) {
+          break
+        }
+      }
+    }
+    if bad.len() > 0 {
+      out.fail(c, n, n.prefix_keyword, "items {bad.join(", ")} don't match their schemas", under)
+      return out
+    }
+    out.items = prefixed
+  }
+  if n.items >= 0 and len > n.prefix.len() {
+    var under: List[Unit] = []
+    var bad: List[String] = []
+    for k in n.prefix.len()..len {
+      let r = eval(s, n.items, list[k], into_item(c, "/" + n.items_keyword, k))
+      if not r.valid {
+        bad.push("{k}")
+        under = joined(under, r.units)
+        if stop(r, c) {
+          break
+        }
+      }
+    }
+    if bad.len() > 0 {
+      out.fail(c, n, n.items_keyword, "items {bad.join(", ")} don't match the schema of {n.items_keyword}", under)
+      return out
+    }
+    out.all_items = true
+  }
+  if n.contains >= 0 {
+    var count = 0
+    for k in 0..len {
+      let r = eval(s, n.contains, list[k], quiet(into_item(c, "/contains", k)))
+      if r.valid {
+        count += 1
+        if s.track and n.draft == DRAFT2020 {
+          out.item_at[k] = true
+        }
+      }
+    }
+    if count < n.min_contains {
+      let kw = if n.min_contains == 1 { "contains" } else { "minContains" }
+      out.fail(c, n, kw, "must have at least {n.min_contains} items matching contains, not {count}", [])
+    }
+    if n.max_contains >= 0 and count > n.max_contains {
+      out.fail(c, n, "maxContains", "must have at most {n.max_contains} items matching contains, not {count}", [])
+    }
+  }
+  out
+}
+
+// "i and j" for the first two equal items, or "".
+private fn duplicate(list: List[jsonvalue.Value]) -> String {
+  for i in 0..list.len() {
+    for j in i + 1..list.len() {
+      if jsonvalue.equal(list[i], list[j]) {
+        return "{i} and {j}"
+      }
+    }
+  }
+  ""
+}
+
+private fn object_keywords(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Out {
+  var out = Out()
+  let len = f.len()
+  if n.max_props >= 0 and len > n.max_props {
+    out.fail(c, n, "maxProperties", "must have at most {n.max_props} properties, not {len}", [])
+  }
+  if n.min_props >= 0 and len < n.min_props {
+    out.fail(c, n, "minProperties", "must have at least {n.min_props} properties, not {len}", [])
+  }
+  if n.required.len() > 0 {
+    var missing: List[String] = []
+    for r in n.required {
+      if f.find(r) < 0 {
+        missing.push(r)
+      }
+    }
+    if missing.len() > 0 {
+      out.fail(c, n, "required", "is missing {if missing.len() == 1 { "the property" } else { "the properties" }} {missing.join(", ")}", [])
+    }
+  }
+  if stop(out, c) {
+    return out
+  }
+  if n.prop_names.len() > 0 {
+    var under: List[Unit] = []
+    var bad: List[String] = []
+    for k in 0..n.prop_names.len() {
+      let name = n.prop_names[k]
+      match f.get(name) {
+        some(val) -> {
+          let r = eval(s, n.prop_nodes[k], val, into_member(c, "/properties/" + jsonvalue.escape_pointer(name), name))
+          if r.valid {
+            if s.track {
+              out.props[name] = true
+            }
+          } else {
+            bad.push(name)
+            under = joined(under, r.units)
+            if stop(r, c) {
+              break
+            }
+          }
+        }
+        none -> {}
+      }
+    }
+    if bad.len() > 0 {
+      out.fail(c, n, "properties", "the properties {bad.join(", ")} don't match their schemas", under)
+      if stop(out, c) {
+        return out
+      }
+    }
+  }
+  if n.pattern_props.len() > 0 or n.additional >= 0 {
+    out.add(other_properties(s, n, f, c))
+    if stop(out, c) {
+      return out
+    }
+  }
+  if n.property_names >= 0 {
+    var under: List[Unit] = []
+    var bad: List[String] = []
+    for k in 0..len {
+      let r = eval(s, n.property_names, jsonvalue.string(f.name(k)), into(c, "propertyNames"))
+      if not r.valid {
+        bad.push(f.name(k))
+        under = joined(under, r.units)
+        if stop(r, c) {
+          break
+        }
+      }
+    }
+    if bad.len() > 0 {
+      out.fail(c, n, "propertyNames", "the property names {bad.join(", ")} don't match the schema of propertyNames", under)
+    }
+  }
+  out
+}
+
+// patternProperties and additionalProperties.
+private fn other_properties(s: Schema, n: Node, f: jsonvalue.Fields, c: Cx) -> Out {
+  var out = Out()
+  var under: List[Unit] = []
+  var bad: List[String] = []
+  var extra_under: List[Unit] = []
+  var extra: List[String] = []
+  for k in 0..f.len() {
+    let name = f.name(k)
+    var matched = false
+    for pp in n.pattern_props {
+      if pp.matchers.len() == 0 {
+        continue
+      }
+      let test = pp.matchers[0].test
+      if not test(name) {
+        continue
+      }
+      matched = true
+      let r = eval(s, pp.node, f.value(k), into_member(c, "/patternProperties/" + jsonvalue.escape_pointer(pp.source), name))
+      if r.valid {
+        if s.track {
+          out.props[name] = true
+        }
+      } else {
+        bad.push(name)
+        under = joined(under, r.units)
+      }
+    }
+    if bad.len() > 0 and stop(Out(valid: false), c) {
+      break
+    }
+    if matched or n.additional < 0 or n.prop_index.has(name) {
+      continue
+    }
+    let r = eval(s, n.additional, f.value(k), into_member(c, "/additionalProperties", name))
+    if r.valid {
+      if s.track {
+        out.props[name] = true
+      }
+    } else {
+      extra.push(name)
+      extra_under = joined(extra_under, r.units)
+      if stop(r, c) {
+        break
+      }
+    }
+  }
+  if bad.len() > 0 {
+    out.fail(c, n, "patternProperties", "the properties {bad.join(", ")} don't match their patterns' schemas", under)
+  }
+  if extra.len() > 0 {
+    out.fail(c, n, "additionalProperties", "the properties {extra.join(", ")} aren't allowed by additionalProperties", extra_under)
+  }
+  out
+}
+
+// unevaluatedItems and unevaluatedProperties: what nothing else evaluated.
+private fn unevaluated(s: Schema, n: Node, v: jsonvalue.Value, c: Cx, so_far: Out) -> Out {
+  var out = so_far
+  match v {
+    Arr(list) -> if n.unevaluated_items >= 0 and not out.all_items {
+      var under: List[Unit] = []
+      var bad: List[String] = []
+      for k in out.items..list.len() {
+        if out.item_at.has(k) {
+          continue
+        }
+        let r = eval(s, n.unevaluated_items, list[k], into_item(c, "/unevaluatedItems", k))
+        if not r.valid {
+          bad.push("{k}")
+          under = joined(under, r.units)
+          if stop(r, c) {
+            break
+          }
+        }
+      }
+      if bad.len() > 0 {
+        out.fail(c, n, "unevaluatedItems", "items {bad.join(", ")} aren't allowed by unevaluatedItems", under)
+      } else {
+        out.all_items = true
+      }
+    }
+    Obj(f) -> if n.unevaluated_props >= 0 and not out.all_props {
+      var under: List[Unit] = []
+      var bad: List[String] = []
+      for k in 0..f.len() {
+        let name = f.name(k)
+        if out.props.has(name) {
+          continue
+        }
+        let r = eval(s, n.unevaluated_props, f.value(k), into_member(c, "/unevaluatedProperties", name))
+        if not r.valid {
+          bad.push(name)
+          under = joined(under, r.units)
+          if stop(r, c) {
+            break
+          }
+        }
+      }
+      if bad.len() > 0 {
+        out.fail(c, n, "unevaluatedProperties", "the properties {bad.join(", ")} aren't allowed by unevaluatedProperties", under)
+      } else {
+        out.all_props = true
+      }
+    }
+    _ -> {}
+  }
+  out
+}
+
+// ================================================================ content and formats
+
+// contentEncoding (base64), contentMediaType (application/json), contentSchema.
+private fn content(s: Schema, n: Node, text: String, c: Cx) -> Out {
+  var out = Out()
+  var decoded = text
+  if n.content_encoding == "base64" {
+    match base64.decode(text) {
+      some(b) -> decoded = b.to_string() ?? ""
+      none -> {
+        out.fail(c, n, "contentEncoding", "isn't base64", [])
+        return out
+      }
+    }
+  }
+  if n.content_media != "application/json" {
+    return out
+  }
+  let parsed = jsonvalue.parse(decoded) catch {
+    out.fail(c, n, "contentMediaType", "isn't JSON", [])
+    return out
+  }
+  if n.content_schema >= 0 {
+    out.through(eval(s, n.content_schema, parsed, into(c, "contentSchema")), c, n, "contentSchema", "its JSON content doesn't match contentSchema")
+  }
+  out
+}
+
+// ================================================================ multipleOf, exactly
+
+/*
+  Whether `a` is a multiple of `b`, exactly, whatever their size: with
+  a = A × 10^ea and b = B × 10^eb, and B = 2^twos × 5^fives × C, it is when
+  ea >= eb, C divides A, and A × 10^(ea - eb) has enough 2s and 5s.
+*/
+private fn multiple_of(a: String, b: String) -> Bool {
+  let x = jsonvalue.number_parts(a)
+  let y = jsonvalue.number_parts(b)
+  if x.digits == "" {
+    return true
+  }
+  if y.digits == "" or x.exponent < y.exponent {
+    return false
+  }
+  let k = x.exponent - y.exponent
+  var rest = y.digits
+  var twos = 0
+  while remainder_small(rest, 2) == 0 {
+    rest = divide_small(rest, 2)
+    twos += 1
+  }
+  var fives = 0
+  while remainder_small(rest, 5) == 0 {
+    rest = divide_small(rest, 5)
+    fives += 1
+  }
+  divides(x.digits, 2, twos - k) and divides(x.digits, 5, fives - k) and remainder_big(x.digits, rest) == "0"
+}
+
+// Whether d^times divides the number.
+private fn divides(digits: String, d: Int, times: Int) -> Bool {
+  var n = digits
+  for _i in 0..times {
+    if remainder_small(n, d) != 0 {
+      return false
+    }
+    n = divide_small(n, d)
+  }
+  true
+}
+
+private fn remainder_small(digits: String, d: Int) -> Int {
+  var r = 0
+  for i in 0..digits.len() {
+    r = (r * 10 + digits.byte(i) - 48) % d
+  }
+  r
+}
+
+private fn divide_small(digits: String, d: Int) -> String {
+  var out: List[Int] = []
+  var r = 0
+  for i in 0..digits.len() {
+    r = r * 10 + digits.byte(i) - 48
+    let q = r / d
+    r = r % d
+    if q > 0 or out.len() > 0 {
+      out.push(48 + q)
+    }
+  }
+  String.from_bytes(out) ?? "0"
+}
+
+// a mod m for numbers in decimal digits ("0" when it divides).
+private fn remainder_big(a: String, m: String) -> String {
+  if m.len() <= 17 {
+    let d = m.to_int() ?? 1
+    var r = 0
+    for i in 0..a.len() {
+      r = (r * 10 + a.byte(i) - 48) % d
+    }
+    return "{r}"
+  }
+  var r = "0"
+  for i in 0..a.len() {
+    r = trim_zeros(r + a.slice(i, i + 1))
+    while compare_digits(r, m) >= 0 {
+      r = subtract_digits(r, m)
+    }
+  }
+  r
+}
+
+private fn trim_zeros(s: String) -> String {
+  var i = 0
+  while i < s.len() - 1 and s.byte(i) == 48 {
+    i += 1
+  }
+  s.slice(i, s.len())
+}
+
+private fn compare_digits(a: String, b: String) -> Int {
+  if a.len() != b.len() {
+    return if a.len() < b.len() { -1 } else { 1 }
+  }
+  for i in 0..a.len() {
+    if a.byte(i) != b.byte(i) {
+      return if a.byte(i) < b.byte(i) { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+// a - b, when a >= b.
+private fn subtract_digits(a: String, b: String) -> String {
+  var out = List.filled(a.len(), 48)
+  var borrow = 0
+  var i = a.len() - 1
+  var j = b.len() - 1
+  while i >= 0 {
+    var d = a.byte(i) - 48 - borrow - (if j >= 0 { b.byte(j) - 48 } else { 0 })
+    borrow = 0
+    if d < 0 {
+      d += 10
+      borrow = 1
+    }
+    out[i] = 48 + d
+    i -= 1
+    j -= 1
+  }
+  trim_zeros(String.from_bytes(out) ?? "0")
+}
+
+// ================================================================ compiling
+
+/*
+  A compiled schema: validate values with is_valid, validate, errors,
+  check and output. Compile it once; it can be used from any process.
+*/
+type Schema {
+  nodes: List[Node]
+  resources: List[Resource]
+  track: Bool
+  max_depth: Int
+  short_circuit: Bool
+  json: jsonvalue.Options
+  root_draft: Int
+
+  // Whether the value matches: the quickest check.
+  fn is_valid(self, v: jsonvalue.Value) -> Bool {
+    eval(self, 0, v, Cx(all: not self.short_circuit)).valid
+  }
+
+  // Nothing when the value matches; Invalid otherwise, its message
+  // listing each error and its fields each failing location's messages.
+  fn validate(self, v: jsonvalue.Value) -> ! {
+    if eval(self, 0, v, Cx()).valid {
+      return
+    }
+    let leaves = leaves_of(eval(self, 0, v, Cx(detail: true)).units)
+    var lines: List[String] = []
+    var fields: Map[String, String] = {}
+    for u in leaves {
+      lines.push("at '{u.instance_location}': {u.error}")
+      let before = fields[u.instance_location] ?? ""
+      fields[u.instance_location] = if before == "" { u.error } else { before + "; " + u.error }
+    }
+    Invalid("jsonschema: the value doesn't match the schema: {lines.join("; ")}", fields)
+  }
+
+  // Reads JSON text, then validates it: Invalid when it isn't JSON either.
+  fn validate_text(self, text: String) -> ! {
+    self.validate(jsonvalue.parse_with(text, self.json))
+  }
+
+  // Every error, flat (the "basic" output): each failing keyword.
+  fn errors(self, v: jsonvalue.Value) -> List[Unit] {
+    flatten(eval(self, 0, v, Cx(detail: true)).units)
+  }
+
+  // The whole result as a tree (the "detailed" output).
+  fn check(self, v: jsonvalue.Value) -> Unit {
+    let out = eval(self, 0, v, Cx(detail: true))
+    let why = if out.valid { "" } else { "doesn't match the schema" }
+    Unit(valid: out.valid, keyword_location: "", absolute_keyword_location: self.nodes[0].abs, instance_location: "", error: why, errors: out.units)
+  }
+
+  // The specification's output: "flag", "basic" or "detailed", as JSON.
+  fn output(self, v: jsonvalue.Value, form: String) -> jsonvalue.Value! {
+    match form {
+      "flag" -> jsonvalue.object().bool("valid", self.is_valid(v)).done()
+      "basic" -> basic_output(self.check(v))
+      "detailed" -> detailed_output(self.check(v), true)
+      _ -> Invalid("jsonschema: the output format {form} is unknown: flag, basic or detailed", {"form": form})
+    }
+  }
+
+  // The draft of the schema's root: DRAFT2020, DRAFT2019 or DRAFT7.
+  fn draft(self) -> Int {
+    self.root_draft
+  }
+}
+
+// Compiles a schema written as JSON text, with the default options.
+fn compile(text: String) -> Schema! {
+  compile_with(text, Options())
+}
+
+fn compile_with(text: String, o: Options) -> Schema! {
+  let v = jsonvalue.parse_with(text, o.json) catch e {
+    return Invalid("jsonschema: the schema isn't JSON: {e.message}", e.fields)
+  }
+  compile_value(v, o)
+}
+
+// Compiles a schema already read.
+fn compile_value(v: jsonvalue.Value, o: Options) -> Schema! {
+  if o.validate_schema {
+    check_schema(v, o)?
+  }
+  let p = prepare(v, o)
+  var nodes: List[Node] = []
+  var track = false
+  for i in 0..p.sc.infos.len() {
+    let n = compile_node(p, i, o)
+    if n.unevaluated_items >= 0 or n.unevaluated_props >= 0 {
+      track = true
+    }
+    nodes.push(n)
+  }
+  Schema(nodes, p.sc.resources, track, o.max_depth, o.short_circuit, o.json, nodes[0].draft)
+}
+
+/*
+  Checks a schema against its metaschema ("$schema", or the draft of
+  Options.draft): Invalid listing what's wrong.
+*/
+fn check_schema(v: jsonvalue.Value, o: Options) -> ! {
+  let named = without_fragment((v.get("$schema") ?? jsonvalue.Null).as_string() ?? "")
+  let uri = if named != "" { named } else { metaschema_uri(o.draft) }
+  let doc = load(uri, o)
+  var mo = o
+  mo.validate_schema = false
+  mo.base_uri = uri
+  mo.assert_format = "never"
+  let m = compile_value(doc, mo)
+  m.validate(v) catch e {
+    return Invalid("jsonschema: the schema doesn't match its metaschema {uri}: {e.message.replace("jsonschema: the value doesn't match the schema: ", "")}", e.fields)
+  }
+}
+
+// The metaschema of a draft.
+fn metaschema_uri(draft: Int) -> String {
+  if draft == DRAFT7 {
+    return "http://json-schema.org/draft-07/schema"
+  }
+  if draft == DRAFT2019 {
+    return "https://json-schema.org/draft/2019-09/schema"
+  }
+  "https://json-schema.org/draft/2020-12/schema"
+}
+
+// ================================================================ output formats
+
+// The units with no units under them: the errors themselves.
+private fn leaves_of(units: List[Unit]) -> List[Unit] {
+  var out: List[Unit] = []
+  for u in units {
+    if u.errors.len() == 0 {
+      out.push(u)
+    } else {
+      out = joined(out, leaves_of(u.errors))
+    }
+  }
+  out
+}
+
+// Every unit, depth first, without their units under them.
+private fn flatten(units: List[Unit]) -> List[Unit] {
+  var out: List[Unit] = []
+  for u in units {
+    out.push(Unit(keyword_location: u.keyword_location, absolute_keyword_location: u.absolute_keyword_location, instance_location: u.instance_location, error: u.error))
+    out = joined(out, flatten(u.errors))
+  }
+  out
+}
+
+private fn unit_json(u: Unit) -> jsonvalue.ObjectBuilder {
+  jsonvalue.object()
+    .string("keywordLocation", u.keyword_location)
+    .string("absoluteKeywordLocation", u.absolute_keyword_location)
+    .string("instanceLocation", u.instance_location)
+}
+
+private fn basic_output(root: Unit) -> jsonvalue.Value {
+  if root.valid {
+    return jsonvalue.object().bool("valid", true).done()
+  }
+  var items: List[jsonvalue.Value] = []
+  for u in flatten(root.errors) {
+    items.push(unit_json(u).string("error", u.error).done())
+  }
+  jsonvalue.object().bool("valid", false).value("errors", jsonvalue.array(items)).done()
+}
+
+private fn detailed_output(u: Unit, top: Bool) -> jsonvalue.Value {
+  var b = jsonvalue.object().bool("valid", u.valid)
+  if top and u.valid {
+    return b.done()
+  }
+  b = b.string("keywordLocation", u.keyword_location).string("absoluteKeywordLocation", u.absolute_keyword_location).string("instanceLocation", u.instance_location)
+  if u.errors.len() == 0 {
+    return b.string("error", u.error).done()
+  }
+  var items: List[jsonvalue.Value] = []
+  for e in u.errors {
+    items.push(detailed_output(e, false))
+  }
+  b.value("errors", jsonvalue.array(items)).done()
+}

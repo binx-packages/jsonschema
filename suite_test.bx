@@ -1,0 +1,96 @@
+/*
+  suite_test.bx: the official JSON-Schema-Test-Suite (testdata/, MIT, see
+  NOTICE), every file of drafts 2020-12, 2019-09 and 7, optional/ and
+  optional/format/ included.
+
+    Each case is validated twice, with is_valid and with errors(), and
+    both must give the suite's answer. The suite's remote schemas
+    (testdata/remotes) are served as http://localhost:1234/ by a loader.
+    optional/format runs with assert_format "always", optional/content
+    with assert_content: both are optional behaviours the suite tests.
+*/
+
+import fs
+import jsonschema
+import jsonvalue
+
+let SUITE = "testdata/tests"
+let REMOTES = "http://localhost:1234/"
+
+// The suite's remote schemas, read from testdata/remotes.
+private fn remote(uri: String) -> String! {
+  if not uri.starts_with(REMOTES) {
+    return NotFound("no remote {uri}")
+  }
+  fs.read("testdata/remotes/" + uri.slice(REMOTES.len(), uri.len()))
+}
+
+// Every .json file under a folder.
+private fn files(dir: String) -> List[String]! {
+  var out: List[String] = []
+  for name in fs.list(dir) {
+    let path = dir + "/" + name
+    if fs.is_dir(path) {
+      for f in files(path) {
+        out.push(f)
+      }
+    } else if name.ends_with(".json") {
+      out.push(path)
+    }
+  }
+  out
+}
+
+private fn text(v: jsonvalue.Value, key: String) -> String {
+  (v.get(key) ?? jsonvalue.Null).as_string() ?? ""
+}
+
+// Runs one draft: how many cases passed, and a line per case that didn't.
+private fn run(folder: String, draft: Int) -> List[String]! {
+  var failures: List[String] = []
+  var passed = 0
+  for path in files("{SUITE}/{folder}") {
+    for g in jsonvalue.parse(fs.read(path)).items() {
+      var o = jsonschema.Options(draft: draft).with_loader(remote)
+      if path.contains("optional/format/") {
+        o.assert_format = "always"
+      }
+      if path.contains("optional/content") {
+        o.assert_content = true
+      }
+      let tests = (g.get("tests") ?? jsonvalue.Null).items()
+      match jsonschema.compile_value(g.get("schema") ?? jsonvalue.Null, o) {
+        ok(s) -> for t in tests {
+          let data = t.get("data") ?? jsonvalue.Null
+          let want = (t.get("valid") ?? jsonvalue.Null).as_bool() ?? false
+          if s.is_valid(data) == want and (s.errors(data).len() == 0) == want {
+            passed += 1
+          } else {
+            failures.push("{path}: {text(g, "description")}: {text(t, "description")}")
+          }
+        }
+        err(e) -> failures.push("{path}: {text(g, "description")}: {e.message}")
+      }
+    }
+  }
+  failures.push("passed {passed}")
+  failures
+}
+
+fn test_draft_2020_12() -> ! {
+  let lines = run("draft2020-12", jsonschema.DRAFT2020)
+  assert(lines.len() == 1, lines.join("\n"))
+  assert_eq(lines[0], "passed 2374")
+}
+
+fn test_draft_2019_09() -> ! {
+  let lines = run("draft2019-09", jsonschema.DRAFT2019)
+  assert(lines.len() == 1, lines.join("\n"))
+  assert_eq(lines[0], "passed 2329")
+}
+
+fn test_draft_7() -> ! {
+  let lines = run("draft7", jsonschema.DRAFT7)
+  assert(lines.len() == 1, lines.join("\n"))
+  assert_eq(lines[0], "passed 1877")
+}

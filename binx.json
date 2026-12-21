@@ -1,0 +1,8 @@
+{
+  "name": "jsonschema",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "jsonvalue": "../jsonvalue",
+    "regex": "../regex"
+  }
+}

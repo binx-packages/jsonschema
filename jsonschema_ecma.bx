@@ -1,0 +1,647 @@
+/*
+  jsonschema_ecma.bx: JSON Schema's regular expressions (ECMA-262, read
+  with the `u` flag, as the 2020-12 specification asks) checked and
+  turned into the RE2 syntax of the regex package.
+
+    let t = jsonschema_ecma.translate('^\p{Letter}+\s\d{3}$')
+    t.valid       true: it's ECMA-262
+    t.supported   true: RE2 can run it
+    t.pattern     the same pattern for regex.compile
+
+  What ECMA-262 has and RE2 hasn't (lookahead, lookbehind, backreferences)
+  makes a pattern valid but unsupported. What differs is rewritten: `.`
+  stops at \r, \u2028 and \u2029 too, `\s` takes Unicode's spaces, `[]`
+  matches nothing and `[^]` anything, `\cX`, `\u{...}` and `\uXXXX` become
+  code points.
+
+  Contents:
+    - the result
+    - reading a pattern
+    - escapes
+    - classes
+    - small helpers
+*/
+
+// ================================================================ the result
+
+type Translated {
+  // The pattern is ECMA-262 (with the u flag).
+  valid: Bool
+
+  // RE2 can run it: no lookaround, no backreference.
+  supported: Bool
+
+  // The pattern in RE2's syntax (when valid and supported).
+  pattern: String
+
+  // Why it isn't valid, or isn't supported ("" when it's both).
+  reason: String
+}
+
+// ECMA-262's \s: Unicode's spaces and line ends, and the byte order mark.
+let SPACES = '\x{9}-\x{d}\x{20}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}'
+
+// Everything that isn't in SPACES.
+let NOT_SPACES = '\x{0}-\x{8}\x{e}-\x{1f}\x{21}-\x{9f}\x{a1}-\x{167f}\x{1681}-\x{1fff}\x{200b}-\x{2027}\x{202a}-\x{202e}\x{2030}-\x{205e}\x{2060}-\x{2fff}\x{3001}-\x{fefe}\x{ff00}-\x{10ffff}'
+
+// ECMA-262's `.`: anything but a line end.
+let DOT = '[^\n\r\x{2028}\x{2029}]'
+
+// A class that matches nothing, and one that matches anything.
+let NOTHING = '[^\x{0}-\x{10ffff}]'
+let ANYTHING = '[\x{0}-\x{10ffff}]'
+
+// RE2's largest repetition count.
+let MAX_COUNT = 1000
+
+// What came last, for the quantifier after it.
+let LAST_NONE = 0
+let LAST_ATOM = 1
+let LAST_ASSERTION = 2
+let LAST_QUANTIFIER = 3
+
+/*
+  Reads an ECMA-262 pattern and writes it for RE2. A pattern that isn't
+  ECMA-262 has valid false; one RE2 can't run has supported false.
+*/
+fn translate(p: String) -> Translated {
+  var r = Reader(p: p)
+  r.run()
+  if not r.ok {
+    return Translated(false, false, "", r.reason)
+  }
+  if r.unsupported != "" {
+    return Translated(true, false, "", r.unsupported)
+  }
+  Translated(true, true, r.out.join(""), "")
+}
+
+// Whether the pattern is ECMA-262, supported by RE2 or not.
+fn valid(p: String) -> Bool {
+  translate(p).valid
+}
+
+// ================================================================ reading a pattern
+
+// Walks the pattern once, writing RE2 text into `out`.
+type Reader {
+  p: String
+  i: Int = 0
+  out: List[String] = []
+  ok: Bool = true
+  reason: String = ""
+  unsupported: String = ""
+  depth: Int = 0
+  last: Int = LAST_NONE
+  cp: Int = 0
+  piece: String = ""
+
+  // Stops with the reason the pattern isn't ECMA-262.
+  var fn bad(self, why: String) {
+    if self.ok {
+      self.ok = false
+      self.reason = why
+    }
+  }
+
+  // Notes the first thing RE2 can't do.
+  var fn cannot(self, why: String) {
+    if self.unsupported == "" {
+      self.unsupported = why
+    }
+  }
+
+  var fn run(self) {
+    let n = self.p.len()
+    while self.ok and self.i < n {
+      let c = self.p.byte(self.i)
+      if c == 40 {
+        self.open()
+      } else if c == 41 {
+        self.close()
+      } else if c == 124 {
+        self.out.push("|")
+        self.i += 1
+        self.last = LAST_NONE
+      } else if c == 94 or c == 36 {
+        self.out.push(if c == 94 { "^" } else { "$" })
+        self.i += 1
+        self.last = LAST_ASSERTION
+      } else if c == 46 {
+        self.out.push(DOT)
+        self.i += 1
+        self.last = LAST_ATOM
+      } else if c == 42 or c == 43 or c == 63 {
+        self.repeat_mark(c)
+      } else if c == 123 {
+        self.count()
+      } else if c == 125 or c == 93 {
+        self.bad("a lone '{if c == 125 { "}" } else { "]" }}' must be escaped")
+      } else if c == 91 {
+        self.class()
+      } else if c == 92 {
+        self.escape()
+      } else {
+        let w = width(c)
+        self.out.push(literal(self.p.slice(self.i, self.i + w)))
+        self.i += w
+        self.last = LAST_ATOM
+      }
+    }
+    if self.ok and self.depth > 0 {
+      self.bad("a group isn't closed: missing )")
+    }
+  }
+
+  // ( and what may follow it: ?: ?= ?! ?<= ?<! ?<name>
+  var fn open(self) {
+    let rest = self.p.slice(self.i, self.p.len())
+    self.depth += 1
+    self.last = LAST_NONE
+    if not rest.starts_with("(?") {
+      self.out.push("(")
+      self.i += 1
+      return
+    }
+    if rest.starts_with("(?:") {
+      self.out.push("(?:")
+      self.i += 3
+      return
+    }
+    if rest.starts_with("(?=") or rest.starts_with("(?!") or rest.starts_with("(?<=") or rest.starts_with("(?<!") {
+      self.cannot("lookahead and lookbehind")
+      self.out.push("(?:")
+      self.i += if rest.starts_with("(?<") { 4 } else { 3 }
+      return
+    }
+    if rest.starts_with("(?<") {
+      let end = rest.find(">") ?? -1
+      let name = if end > 3 { rest.slice(3, end) } else { "" }
+      if not group_name(name) {
+        self.bad("a group's name must be letters, digits, _ and $, not starting with a digit")
+        return
+      }
+      self.out.push("(?P<{name}>")
+      self.i += end + 1
+      return
+    }
+    self.bad("(? must be followed by :, =, !, <= , <! or <name>")
+  }
+
+  var fn close(self) {
+    if self.depth == 0 {
+      self.bad("a ) has no ( before it")
+      return
+    }
+    self.depth -= 1
+    self.out.push(")")
+    self.i += 1
+    self.last = LAST_ATOM
+  }
+
+  // * + ? and their lazy forms.
+  var fn repeat_mark(self, c: Int) {
+    if self.last != LAST_ATOM {
+      self.bad("a quantifier has nothing to repeat")
+      return
+    }
+    self.out.push(if c == 42 { "*" } else if c == 43 { "+" } else { "?" })
+    self.i += 1
+    self.lazy()
+  }
+
+  // A ? after a quantifier makes it lazy.
+  var fn lazy(self) {
+    if self.i < self.p.len() and self.p.byte(self.i) == 63 {
+      self.out.push("?")
+      self.i += 1
+    }
+    self.last = LAST_QUANTIFIER
+  }
+
+  // {n} {n,} {n,m}
+  var fn count(self) {
+    let rest = self.p.slice(self.i, self.p.len())
+    let end = rest.find("}") ?? -1
+    if end < 0 {
+      self.bad("a lone '\{' must be escaped")
+      return
+    }
+    let inside = rest.slice(1, end)
+    let parts = inside.split(",")
+    if parts.len() > 2 or not digits(parts[0]) or parts.len() == 2 and parts[1] != "" and not digits(parts[1]) {
+      self.bad("a lone '\{' must be escaped")
+      return
+    }
+    if self.last != LAST_ATOM {
+      self.bad("a quantifier has nothing to repeat")
+      return
+    }
+    let low = parts[0].to_int() ?? MAX_COUNT + 1
+    var high = low
+    if parts.len() == 2 {
+      high = if parts[1] == "" { low } else { parts[1].to_int() ?? MAX_COUNT + 1 }
+    }
+    if high < low {
+      self.bad("the numbers of \{{inside}} are out of order")
+      return
+    }
+    if high > MAX_COUNT {
+      self.cannot("repetition counts over {MAX_COUNT}")
+    }
+    self.out.push("\{{inside}}")
+    self.i += end + 1
+    self.lazy()
+  }
+
+  // ================================================================ escapes
+
+  var fn escape(self) {
+    let n = self.p.len()
+    if self.i + 1 >= n {
+      self.bad("the pattern ends with a lone \\")
+      return
+    }
+    let c = self.p.byte(self.i + 1)
+    self.last = LAST_ATOM
+    if c == 98 or c == 66 {
+      self.out.push(if c == 98 { "\\b" } else { "\\B" })
+      self.i += 2
+      self.last = LAST_ASSERTION
+      return
+    }
+    if c == 100 or c == 68 or c == 119 or c == 87 {
+      self.out.push("\\" + self.p.slice(self.i + 1, self.i + 2))
+      self.i += 2
+      return
+    }
+    if c == 115 or c == 83 {
+      self.out.push(if c == 115 { "[{SPACES}]" } else { "[{NOT_SPACES}]" })
+      self.i += 2
+      return
+    }
+    if c >= 49 and c <= 57 or c == 107 {
+      self.backreference(c)
+      return
+    }
+    if c == 112 or c == 80 {
+      self.property(c == 80, false)
+      return
+    }
+    self.char_escape(false)
+    if self.cp >= 0 {
+      self.out.push(hex_char(self.cp))
+    }
+  }
+
+  // \1 or \k<name>: valid ECMA-262, beyond RE2.
+  var fn backreference(self, c: Int) {
+    self.cannot("backreferences")
+    if c != 107 {
+      self.i += 2
+      while self.i < self.p.len() and is_digit(self.p.byte(self.i)) {
+        self.i += 1
+      }
+      return
+    }
+    let rest = self.p.slice(self.i, self.p.len())
+    let end = rest.find(">") ?? -1
+    if not rest.starts_with("\\k<") or end < 0 or not group_name(rest.slice(3, end)) {
+      self.bad("\\k must be followed by <name>")
+      return
+    }
+    self.i += end + 1
+  }
+
+  // \p{...} or \P{...}: a Unicode category or script.
+  var fn property(self, negated: Bool, in_class: Bool) {
+    let rest = self.p.slice(self.i, self.p.len())
+    let end = rest.find("}") ?? -1
+    if not rest.slice(2, rest.len()).starts_with("\{") or end < 0 {
+      self.bad("\\p must be followed by \{name}")
+      return
+    }
+    var name = rest.slice(3, end)
+    let eq = name.find("=") ?? -1
+    if eq >= 0 {
+      let kind = name.slice(0, eq)
+      if kind != "General_Category" and kind != "gc" and kind != "Script" and kind != "sc" and kind != "Script_Extensions" and kind != "scx" {
+        self.bad("unknown Unicode property {kind}")
+        return
+      }
+      name = name.slice(eq + 1, name.len())
+    }
+    if name == "" {
+      self.bad("\\p\{} needs a name")
+      return
+    }
+    let letter = if negated { "P" } else { "p" }
+    self.out.push("\\{letter}\{{name}}")
+    self.i += end + 1
+    self.last = if in_class { self.last } else { LAST_ATOM }
+  }
+
+  /*
+    An escape standing for one character: \t \n \v \f \r \cX \0 \xHH
+    \uHHHH \u{H...} and escaped syntax characters (\- too in a class).
+    Leaves the code point in `cp`, or -1 after bad().
+  */
+  var fn char_escape(self, in_class: Bool) {
+    let c = self.p.byte(self.i + 1)
+    self.i += 2
+    self.cp = -1
+    if c == 116 or c == 110 or c == 118 or c == 102 or c == 114 {
+      self.cp = if c == 116 { 9 } else if c == 110 { 10 } else if c == 118 { 11 } else if c == 102 { 12 } else { 13 }
+    } else if c == 99 {
+      self.control()
+    } else if c == 48 {
+      if self.i < self.p.len() and is_digit(self.p.byte(self.i)) {
+        self.bad("\\0 can't be followed by a digit")
+      } else {
+        self.cp = 0
+      }
+    } else if c == 120 {
+      self.hex_digits(2)
+    } else if c == 117 {
+      self.unicode_escape()
+    } else if syntax_char(c) or in_class and c == 45 {
+      self.cp = c
+    } else {
+      self.bad("\\{self.p.slice(self.i - 1, self.i - 1 + width(c))} isn't an escape ECMA-262 knows")
+    }
+  }
+
+  // \cX: the letter X's control character.
+  var fn control(self) {
+    let n = self.p.len()
+    let l = if self.i < n { self.p.byte(self.i) } else { 0 }
+    if l >= 65 and l <= 90 or l >= 97 and l <= 122 {
+      self.cp = l % 32
+      self.i += 1
+      return
+    }
+    self.bad("\\c must be followed by a letter")
+  }
+
+  // `count` hexadecimal digits at i, read into cp.
+  var fn hex_digits(self, count: Int) {
+    if self.i + count > self.p.len() {
+      self.bad("\\x and \\u need {count} hexadecimal digits")
+      return
+    }
+    let v = hex_value(self.p.slice(self.i, self.i + count))
+    if v < 0 {
+      self.bad("\\x and \\u need {count} hexadecimal digits")
+      return
+    }
+    self.cp = v
+    self.i += count
+  }
+
+  // \uHHHH (a surrogate pair \uD83D\uDC32 is one code point) or \u{H...}.
+  var fn unicode_escape(self) {
+    let rest = self.p.slice(self.i, self.p.len())
+    if rest.starts_with("\{") {
+      let end = rest.find("}") ?? -1
+      let v = if end > 1 and end <= 7 { hex_value(rest.slice(1, end)) } else { -1 }
+      if v < 0 or v > 0x10FFFF {
+        self.bad("\\u\{...} needs a code point in hexadecimal")
+        return
+      }
+      self.cp = v
+      self.i += end + 1
+      return
+    }
+    self.hex_digits(4)
+    let high = self.cp
+    if high < 0xD800 or high > 0xDBFF or not self.p.slice(self.i, self.p.len()).starts_with("\\u") {
+      return
+    }
+    let low = if self.i + 6 <= self.p.len() { hex_value(self.p.slice(self.i + 2, self.i + 6)) } else { -1 }
+    if low >= 0xDC00 and low <= 0xDFFF {
+      self.cp = 0x10000 + (high - 0xD800) * 1024 + (low - 0xDC00)
+      self.i += 6
+    }
+  }
+
+  // ================================================================ classes
+
+  // [...] or [^...]
+  var fn class(self) {
+    let n = self.p.len()
+    self.i += 1
+    var negated = false
+    if self.i < n and self.p.byte(self.i) == 94 {
+      negated = true
+      self.i += 1
+    }
+    var items: List[String] = []
+    var closed = false
+    while self.ok and self.i < n {
+      if self.p.byte(self.i) == 93 {
+        closed = true
+        self.i += 1
+        break
+      }
+      self.class_atom()
+      let first = self.cp
+      let first_text = self.piece
+      if not self.ok {
+        return
+      }
+      let dash = self.i + 1 < n and self.p.byte(self.i) == 45 and self.p.byte(self.i + 1) != 93
+      if not dash {
+        items.push(first_text)
+        continue
+      }
+      self.i += 1
+      self.class_atom()
+      if not self.ok {
+        return
+      }
+      if first < 0 or self.cp < 0 {
+        self.bad("a class like \\d can't be the end of a range")
+        return
+      }
+      if self.cp < first {
+        self.bad("a range in [...] is out of order")
+        return
+      }
+      items.push("{hex_char(first)}-{hex_char(self.cp)}")
+    }
+    if not closed {
+      self.bad("a [ isn't closed: missing ]")
+      return
+    }
+    self.last = LAST_ATOM
+    if items.len() == 0 {
+      self.out.push(if negated { ANYTHING } else { NOTHING })
+      return
+    }
+    self.out.push("[{if negated { "^" } else { "" }}{items.join("")}]")
+  }
+
+  /*
+    One member of a class at i: a character (cp is its code point) or a
+    class escape like \d (cp is -1). `piece` is its RE2 text.
+  */
+  var fn class_atom(self) {
+    let n = self.p.len()
+    if self.i >= n {
+      self.bad("a [ isn't closed: missing ]")
+      return
+    }
+    let c = self.p.byte(self.i)
+    if c != 92 {
+      let w = width(c)
+      self.cp = code_point(self.p, self.i)
+      self.piece = hex_char(self.cp)
+      self.i += w
+      return
+    }
+    if self.i + 1 >= n {
+      self.bad("the pattern ends with a lone \\")
+      return
+    }
+    let e = self.p.byte(self.i + 1)
+    if e == 100 or e == 68 or e == 119 or e == 87 {
+      self.cp = -1
+      self.piece = "\\" + self.p.slice(self.i + 1, self.i + 2)
+      self.i += 2
+      return
+    }
+    if e == 115 or e == 83 {
+      self.cp = -1
+      self.piece = if e == 115 { SPACES } else { NOT_SPACES }
+      self.i += 2
+      return
+    }
+    if e == 112 or e == 80 {
+      let before = self.out.len()
+      self.property(e == 80, true)
+      self.cp = -1
+      self.piece = if self.out.len() > before { self.out[before] } else { "" }
+      self.out = keep_first(self.out, before)
+      return
+    }
+    if e == 98 {
+      self.cp = 8
+      self.piece = hex_char(8)
+      self.i += 2
+      return
+    }
+    self.char_escape(true)
+    self.piece = if self.cp >= 0 { hex_char(self.cp) } else { "" }
+  }
+}
+
+// ================================================================ small helpers
+
+private fn is_digit(c: Int) -> Bool {
+  c >= 48 and c <= 57
+}
+
+// ^ $ \ . * + ? ( ) [ ] { } | /
+private fn syntax_char(c: Int) -> Bool {
+  c == 94 or c == 36 or c == 92 or c == 46 or c == 42 or c == 43 or c == 63 or c == 40 or c == 41 or c == 91 or c == 93 or c == 123 or c == 125 or c == 124 or c == 47
+}
+
+private fn digits(s: String) -> Bool {
+  s != "" and all_digits(s)
+}
+
+private fn all_digits(s: String) -> Bool {
+  for i in 0..s.len() {
+    if not is_digit(s.byte(i)) {
+      return false
+    }
+  }
+  true
+}
+
+// A group name: letters, digits, _ and $, not starting with a digit.
+private fn group_name(name: String) -> Bool {
+  if name == "" or is_digit(name.byte(0)) {
+    return false
+  }
+  for i in 0..name.len() {
+    let c = name.byte(i)
+    if not (is_digit(c) or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 or c == 36 or c >= 128) {
+      return false
+    }
+  }
+  true
+}
+
+// How many bytes the UTF-8 character starting with byte c takes.
+fn width(c: Int) -> Int {
+  if c < 0x80 {
+    return 1
+  }
+  if c >= 0xF0 {
+    return 4
+  }
+  if c >= 0xE0 {
+    return 3
+  }
+  2
+}
+
+// The code point of the UTF-8 character at byte i.
+fn code_point(s: String, i: Int) -> Int {
+  let c = s.byte(i)
+  let w = width(c)
+  if w == 1 {
+    return c
+  }
+  var cp = c & (0x3F >> (w - 1))
+  for k in 1..w {
+    cp = (cp << 6) | (s.byte(i + k) & 0x3F)
+  }
+  cp
+}
+
+// A character written for RE2 so it's never taken for syntax.
+private fn literal(ch: String) -> String {
+  if ch.len() == 1 and syntax_char(ch.byte(0)) {
+    return "\\" + ch
+  }
+  ch
+}
+
+// \x{...} for a code point.
+private fn hex_char(cp: Int) -> String {
+  "\\x\{{hex(cp)}}"
+}
+
+let HEX = "0123456789abcdef"
+
+private fn hex(n: Int) -> String {
+  if n < 16 {
+    return HEX.slice(n, n + 1)
+  }
+  hex(n / 16) + HEX.slice(n % 16, n % 16 + 1)
+}
+
+// The value of hexadecimal digits, or -1.
+private fn hex_value(s: String) -> Int {
+  var v = 0
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    let d = if is_digit(c) { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else if c >= 65 and c <= 70 { c - 55 } else { -1 }
+    if d < 0 {
+      return -1
+    }
+    v = v * 16 + d
+  }
+  v
+}
+
+// The first n items.
+private fn keep_first(xs: List[String], n: Int) -> List[String] {
+  var out: List[String] = []
+  for i in 0..n {
+    out.push(xs[i])
+  }
+  out
+}
