@@ -6,7 +6,7 @@
     Each case is validated twice, with is_valid and with errors(), and
     both must give the suite's answer. The suite's remote schemas
     (tests/data/remotes) are served as http://localhost:1234/ by a loader.
-    optional/format runs with assert_format "always", optional/content
+    optional/format runs with assert_format Always, optional/content
     with assert_content: both are optional behaviours the suite tests.
 */
 
@@ -46,14 +46,14 @@ private fn text(v: jsonvalue.Value, key: String) -> String {
 }
 
 // Runs one draft: how many cases passed, and a line per case that didn't.
-private fn run(folder: String, draft: Int) -> List[String]! {
+private fn run(folder: String, draft: jsonschema.Draft) -> List[String]! {
   var failures: List[String] = []
   var passed = 0
   for path in files("{SUITE}/{folder}") {
     for g in jsonvalue.parse(fs.read(path)).items() {
       var o = jsonschema.Options(draft: draft).with_loader(remote)
       if path.contains("optional/format/") {
-        o.assert_format = "always"
+        o.assert_format = jsonschema.Always
       }
       if path.contains("optional/content") {
         o.assert_content = true
@@ -78,19 +78,19 @@ private fn run(folder: String, draft: Int) -> List[String]! {
 }
 
 fn test_draft_2020_12() -> ! {
-  let lines = run("draft2020-12", jsonschema.DRAFT2020)
+  let lines = run("draft2020-12", jsonschema.Draft2020)
   assert(lines.len() == 1, lines.join("\n"))
   assert_eq(lines[0], "passed 2374")
 }
 
 fn test_draft_2019_09() -> ! {
-  let lines = run("draft2019-09", jsonschema.DRAFT2019)
+  let lines = run("draft2019-09", jsonschema.Draft2019)
   assert(lines.len() == 1, lines.join("\n"))
   assert_eq(lines[0], "passed 2329")
 }
 
 fn test_draft_7() -> ! {
-  let lines = run("draft7", jsonschema.DRAFT7)
+  let lines = run("draft7", jsonschema.Draft7)
   assert(lines.len() == 1, lines.join("\n"))
   assert_eq(lines[0], "passed 1877")
 }

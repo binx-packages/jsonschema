@@ -1,0 +1,8 @@
+/*
+  The drafts as numbers, which the validation compares for every value.
+  People see them as `jsonschema.Draft`.
+*/
+
+let DRAFT7 = 7
+let DRAFT2019 = 2019
+let DRAFT2020 = 2020

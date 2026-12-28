@@ -33,16 +33,12 @@
 import base64
 import checking.ecma
 import checking.format
+import checking.drafts
 import checking.meta
 import jsonvalue
 import regex
 
 // ================================================================ drafts, vocabularies and settings
-
-// The drafts, as `Options.draft` and `Schema.draft()` give them.
-let DRAFT7 = 7
-let DRAFT2019 = 2019
-let DRAFT2020 = 2020
 
 // The vocabularies, as bits.
 let CORE = 1
@@ -89,26 +85,66 @@ type Format {
   check: fn(jsonvalue.Value) -> Bool
 }
 
+// The versions of JSON Schema.
+enum Draft {
+  Draft7 = "draft-07"
+  Draft2019 = "2019-09"
+  Draft2020 = "2020-12"
+}
+
+// When "format" is checked.
+enum FormatChecks {
+  // As each draft says: in draft 7; in 2019-09 and 2020-12 only when the
+  // metaschema turns on the format-assertion vocabulary (otherwise it's an
+  // annotation).
+  AsDraft = "auto"
+  // In every draft.
+  Always = "always"
+  Never = "never"
+}
+
+// A format nobody knows, where formats are checked.
+enum UnknownFormats {
+  // Every value passes.
+  PassUnknown = "ignore"
+  // The schema is refused.
+  RefuseUnknown = "error"
+}
+
+// A pattern RE2 can't run (lookaround, backreferences).
+enum UnsupportedPatterns {
+  // The schema is refused.
+  RefusePattern = "error"
+  // The keyword lets every value pass.
+  PassPattern = "ignore"
+}
+
+// The specification's output formats.
+enum Output {
+  // Only whether it's valid.
+  Flag = "flag"
+  // The errors in one list.
+  Basic = "basic"
+  // The errors as a tree, like the schema.
+  Detailed = "detailed"
+}
+
 /*
   Every setting, with its default. Build with only what changes:
-  Options(draft: jsonschema.DRAFT7, assert_format: "always").
+  Options(draft: jsonschema.Draft7, assert_format: jsonschema.Always).
 */
 type Options {
-  // The draft of a schema without "$schema": DRAFT2020, DRAFT2019 or DRAFT7.
-  draft: Int = 2020
+  // The draft of a schema without "$schema".
+  draft: Draft = Draft2020
 
   // The URI of the schema itself, for its relative references and "$id"s.
   base_uri: String = "json-schema:///"
 
-  // "format": "auto" checks it in draft 7, and in 2019-09 and 2020-12
-  // only when the metaschema turns on the format-assertion vocabulary
-  // (otherwise it's an annotation, as the specification says); "always"
-  // checks it in every draft; "never" never does.
-  assert_format: String = "auto"
+  // When "format" is checked.
+  assert_format: FormatChecks = AsDraft
 
-  // A format nobody knows: "ignore" it, or refuse the schema ("error")
-  // when the format would be checked.
-  unknown_formats: String = "ignore"
+  // What a format nobody knows does, when it would be checked.
+  unknown_formats: UnknownFormats = PassUnknown
 
   // Your own formats, by name; they also replace built-in ones.
   formats: Map[String, Format] = {}
@@ -117,9 +153,8 @@ type Options {
   // and "contentSchema" instead of keeping them as annotations.
   assert_content: Bool = false
 
-  // A pattern RE2 can't run (lookaround, backreferences): "error" refuses
-  // the schema; "ignore" lets the keyword pass every value.
-  unsupported_patterns: String = "error"
+  // What a pattern RE2 can't run does.
+  unsupported_patterns: UnsupportedPatterns = RefusePattern
 
   // Compiles "pattern" and "patternProperties"; none: ECMA-262 through
   // the regex package.
@@ -473,24 +508,24 @@ type Dialect {
 
 // Keywords whose value is one schema, a list of them, or a map of them.
 private fn single_keywords(draft: Int) -> List[String] {
-  if draft == DRAFT7 {
+  if draft == drafts.DRAFT7 {
     return ["additionalItems", "additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items"]
   }
-  if draft == DRAFT2019 {
+  if draft == drafts.DRAFT2019 {
     return ["additionalItems", "additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items", "unevaluatedItems", "unevaluatedProperties", "contentSchema"]
   }
   ["additionalProperties", "propertyNames", "not", "if", "then", "else", "contains", "items", "unevaluatedItems", "unevaluatedProperties", "contentSchema"]
 }
 
 private fn list_keywords(draft: Int) -> List[String] {
-  if draft == DRAFT2020 {
+  if draft == drafts.DRAFT2020 {
     return ["allOf", "anyOf", "oneOf", "prefixItems"]
   }
   ["allOf", "anyOf", "oneOf", "items"]
 }
 
 private fn map_keywords(draft: Int) -> List[String] {
-  if draft == DRAFT7 {
+  if draft == drafts.DRAFT7 {
     return ["properties", "patternProperties", "definitions", "dependencies"]
   }
   ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]
@@ -501,7 +536,7 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
   var sc = Scan()
   var queue: List[Place] = []
   for uri in docs.order {
-    let d = docs.drafts[uri] ?? DRAFT2020
+    let d = docs.drafts[uri] ?? drafts.DRAFT2020
     queue.push(Place(uri, "", docs.values[uri] ?? jsonvalue.Null, uri, d, STANDARD, -1, ""))
   }
   for p in extra {
@@ -536,9 +571,9 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
       dialect = Dialect(draft: p.draft, vocab: p.vocab)
     }
     let draft = dialect.draft
-    let ref_only = draft == DRAFT7 and fields.find("$ref") >= 0
+    let ref_only = draft == drafts.DRAFT7 and fields.find("$ref") >= 0
     let id = if ref_only { "" } else { (fields.get("$id") ?? jsonvalue.Null).as_string() ?? "" }
-    if draft == DRAFT7 and id.starts_with("#") {
+    if draft == drafts.DRAFT7 and id.starts_with("#") {
       sc.anchors[resolve_uri(base, id)] = idx
     } else if id != "" {
       base = without_fragment(resolve_uri(base, id))
@@ -554,13 +589,13 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
       sc.resources.push(Resource(uri: base, node: idx))
       sc.ids[base] = sc.ids[base] ?? idx
     }
-    if draft >= DRAFT2019 {
+    if draft >= drafts.DRAFT2019 {
       let anchor = (fields.get("$anchor") ?? jsonvalue.Null).as_string() ?? ""
       if anchor != "" {
         sc.anchors[base + "#" + anchor] = idx
       }
     }
-    if draft == DRAFT2020 {
+    if draft == drafts.DRAFT2020 {
       let dynamic = (fields.get("$dynamicAnchor") ?? jsonvalue.Null).as_string() ?? ""
       if dynamic != "" {
         sc.anchors[base + "#" + dynamic] = sc.anchors[base + "#" + dynamic] ?? idx
@@ -569,7 +604,7 @@ private fn scan_all(docs: Docs, extra: List[Place]) -> Scan {
         sc.resources[res] = r
       }
     }
-    if draft == DRAFT2019 and root and (((fields.get("$recursiveAnchor") ?? jsonvalue.Null).as_bool() ?? false)) {
+    if draft == drafts.DRAFT2019 and root and (((fields.get("$recursiveAnchor") ?? jsonvalue.Null).as_bool() ?? false)) {
       var r = sc.resources[res]
       r.recursive = true
       sc.resources[res] = r
@@ -652,13 +687,13 @@ private fn dialect_of(uri: String, current: Dialect, docs: Docs, depth: Int) -> 
 
 private fn known_draft(u: String) -> Int {
   if u == "https://json-schema.org/draft/2020-12/schema" or u == "http://json-schema.org/draft/2020-12/schema" {
-    return DRAFT2020
+    return drafts.DRAFT2020
   }
   if u == "https://json-schema.org/draft/2019-09/schema" or u == "http://json-schema.org/draft/2019-09/schema" {
-    return DRAFT2019
+    return drafts.DRAFT2019
   }
   if u == "http://json-schema.org/draft-07/schema" or u == "https://json-schema.org/draft-07/schema" {
-    return DRAFT7
+    return drafts.DRAFT7
   }
   -1
 }
@@ -678,13 +713,13 @@ private fn vocabularies(v: jsonvalue.Value, draft: Int) -> Int {
 }
 
 private fn vocabulary_bit(uri: String, draft: Int) -> Int {
-  let prefix = if draft == DRAFT2019 { "https://json-schema.org/draft/2019-09/vocab/" } else { "https://json-schema.org/draft/2020-12/vocab/" }
+  let prefix = if draft == drafts.DRAFT2019 { "https://json-schema.org/draft/2019-09/vocab/" } else { "https://json-schema.org/draft/2020-12/vocab/" }
   if not uri.starts_with(prefix) {
     return 0
   }
   match uri.slice(prefix.len(), uri.len()) {
     "core" -> CORE
-    "applicator" -> if draft == DRAFT2019 { APPLICATOR | UNEVALUATED } else { APPLICATOR }
+    "applicator" -> if draft == drafts.DRAFT2019 { APPLICATOR | UNEVALUATED } else { APPLICATOR }
     "unevaluated" -> UNEVALUATED
     "validation" -> VALIDATION
     "meta-data" -> METADATA
@@ -764,10 +799,10 @@ private fn references(info: Info) -> List[String] {
   var out: List[String] = []
   let f = info.value.as_object() ?? jsonvalue.Fields()
   var kws = ["$ref"]
-  if info.draft == DRAFT2020 {
+  if info.draft == drafts.DRAFT2020 {
     kws.push("$dynamicRef")
   }
-  if info.draft == DRAFT2019 {
+  if info.draft == drafts.DRAFT2019 {
     kws.push("$recursiveRef")
   }
   for kw in kws {
@@ -797,7 +832,7 @@ private fn prepare(root: jsonvalue.Value, o: Options) -> Prepared! {
   var docs = Docs()
   let base = without_fragment(o.base_uri)
   docs.values[base] = root
-  docs.drafts[base] = o.draft
+  docs.drafts[base] = number(o.draft)
   docs.order.push(base)
   var extra: List[Place] = []
   var loads = 0
@@ -808,7 +843,7 @@ private fn prepare(root: jsonvalue.Value, o: Options) -> Prepared! {
     }
     var wanted: Map[String, Int] = {}
     for m in sc.missing {
-      wanted[m] = o.draft
+      wanted[m] = number(o.draft)
     }
     var more = 0
     for info in sc.infos {
@@ -834,7 +869,7 @@ private fn prepare(root: jsonvalue.Value, o: Options) -> Prepared! {
         fail_schema("the schema at {uri} can't be loaded: {if loads >= o.max_documents { "more than {o.max_documents} documents" } else { "its URI names no schema" }}", base)?
       }
       docs.values[uri] = load(uri, o)
-      docs.drafts[uri] = wanted[uri] ?? o.draft
+      docs.drafts[uri] = wanted[uri] ?? number(o.draft)
       docs.order.push(uri)
       loads += 1
     }
@@ -1024,10 +1059,10 @@ private fn compile_node(p: Prepared, i: Int, o: Options) -> Node! {
     some(r) -> n.ref = find_target(sc, resolve_uri(info.base, r.as_string() ?? "")).node
     none -> {}
   }
-  if draft == DRAFT7 and n.ref >= 0 {
+  if draft == drafts.DRAFT7 and n.ref >= 0 {
     return n
   }
-  if draft == DRAFT2020 {
+  if draft == drafts.DRAFT2020 {
     match f.get("$dynamicRef") {
       some(r) -> {
         let uri = resolve_uri(info.base, r.as_string() ?? "")
@@ -1041,7 +1076,7 @@ private fn compile_node(p: Prepared, i: Int, o: Options) -> Node! {
       none -> {}
     }
   }
-  if draft == DRAFT2019 {
+  if draft == drafts.DRAFT2019 {
     match f.get("$recursiveRef") {
       some(r) -> n.recursive_ref = find_target(sc, resolve_uri(info.base, r.as_string() ?? "")).node
       none -> {}
@@ -1051,7 +1086,7 @@ private fn compile_node(p: Prepared, i: Int, o: Options) -> Node! {
     n = compile_applicators(n, sc, info, f)
     n = compile_patterns(n, sc, info, f, o)?
   }
-  if vocab & UNEVALUATED != 0 and draft >= DRAFT2019 {
+  if vocab & UNEVALUATED != 0 and draft >= drafts.DRAFT2019 {
     n.unevaluated_items = sub(sc, info, ["unevaluatedItems"])
     n.unevaluated_props = sub(sc, info, ["unevaluatedProperties"])
   }
@@ -1090,7 +1125,7 @@ private fn compile_applicators(node: Node, sc: Scan, info: Info, f: jsonvalue.Fi
   n.then_schema = sub(sc, info, ["then"])
   n.else_schema = sub(sc, info, ["else"])
   let items = f.get("items") ?? jsonvalue.Null
-  if draft == DRAFT2020 {
+  if draft == drafts.DRAFT2020 {
     n.prefix = subs(sc, info, "prefixItems", (f.get("prefixItems") ?? jsonvalue.Null).items().len())
     n.items = sub(sc, info, ["items"])
   } else if items.is_array() {
@@ -1115,7 +1150,7 @@ private fn compile_applicators(node: Node, sc: Scan, info: Info, f: jsonvalue.Fi
   n.additional = sub(sc, info, ["additionalProperties"])
   n.property_names = sub(sc, info, ["propertyNames"])
   var kws = ["dependencies"]
-  if draft >= DRAFT2019 {
+  if draft >= drafts.DRAFT2019 {
     kws.push("dependentSchemas")
   }
   for kw in kws {
@@ -1183,7 +1218,7 @@ private fn compile_validation(node: Node, f: jsonvalue.Fields, draft: Int) -> No
   n.max_props = count_of(f, "maxProperties")
   n.min_props = count_of(f, "minProperties")
   n.required = strings_of(f.get("required") ?? jsonvalue.Null)
-  if draft >= DRAFT2019 {
+  if draft >= drafts.DRAFT2019 {
     let min = count_of(f, "minContains")
     if min >= 0 {
       n.min_contains = min
@@ -1201,9 +1236,9 @@ private fn compile_format(node: Node, f: jsonvalue.Fields, draft: Int, vocab: In
   var n = node
   let name = (f.get("format") ?? jsonvalue.Null).as_string() ?? ""
   let checked = match o.assert_format {
-    "always" -> true
-    "never" -> false
-    _ -> draft == DRAFT7 or vocab & FORMAT_ASSERTION != 0
+    Always -> true
+    Never -> false
+    AsDraft -> draft == drafts.DRAFT7 or vocab & FORMAT_ASSERTION != 0
   }
   if name == "" or not checked {
     return n
@@ -1213,7 +1248,7 @@ private fn compile_format(node: Node, f: jsonvalue.Fields, draft: Int, vocab: In
     some(c) -> n.format_custom = [c]
     none -> {
       n.format_builtin = format.known(name)
-      if not n.format_builtin and o.unknown_formats == "error" {
+      if not n.format_builtin and o.unknown_formats == RefuseUnknown {
         return Invalid("jsonschema: the format {name} is unknown", {"format": name})
       }
     }
@@ -1244,7 +1279,7 @@ private fn matcher(src: String, o: Options) -> List[Matcher]! {
       err(e) -> why = e.message
     }
   }
-  if o.unsupported_patterns == "ignore" {
+  if o.unsupported_patterns == PassPattern {
     return []
   }
   Invalid("jsonschema: the pattern {src} can't be run: {why}", {"pattern": src})
@@ -2027,7 +2062,7 @@ private fn array_annotations(s: Schema, n: Node, list: List[jsonvalue.Value], c:
   var out = Out()
   out.items = if list.len() < n.prefix.len() { list.len() } else { n.prefix.len() }
   out.all_items = n.items >= 0
-  if n.contains >= 0 and n.draft == DRAFT2020 {
+  if n.contains >= 0 and n.draft == drafts.DRAFT2020 {
     for k in 0..list.len() {
       if valid(s, n.contains, list[k], c.scope, c.depth) {
         out.mark_item(k)
@@ -2188,7 +2223,7 @@ private fn array_keywords(s: Schema, n: Node, list: List[jsonvalue.Value], c: Cx
       let r = eval(s, n.contains, list[k], quiet(into_item(c, "/contains", k)))
       if r.valid {
         count += 1
-        if c.track and n.draft == DRAFT2020 {
+        if c.track and n.draft == drafts.DRAFT2020 {
           out.mark_item(k)
         }
       }
@@ -2602,19 +2637,22 @@ type Schema {
     Unit(valid: out.valid, keyword_location: "", absolute_keyword_location: self.nodes[0].abs, instance_location: "", error: why, errors: out.units())
   }
 
-  // The specification's output: "flag", "basic" or "detailed", as JSON.
-  fn output(self, v: jsonvalue.Value, form: String) -> jsonvalue.Value! {
+  // The specification's output, as JSON.
+  fn output(self, v: jsonvalue.Value, form: Output) -> jsonvalue.Value {
     match form {
-      "flag" -> jsonvalue.object().bool("valid", self.is_valid(v)).done()
-      "basic" -> basic_output(self.check(v))
-      "detailed" -> detailed_output(self.check(v), true)
-      _ -> Invalid("jsonschema: the output format {form} is unknown: flag, basic or detailed", {"form": form})
+      Flag -> jsonvalue.object().bool("valid", self.is_valid(v)).done()
+      Basic -> basic_output(self.check(v))
+      Detailed -> detailed_output(self.check(v), true)
     }
   }
 
-  // The draft of the schema's root: DRAFT2020, DRAFT2019 or DRAFT7.
-  fn draft(self) -> Int {
-    self.root_draft
+  // The draft of the schema's root.
+  fn draft(self) -> Draft {
+    match self.root_draft {
+      7 -> Draft7
+      2019 -> Draft2019
+      _ -> Draft2020
+    }
   }
 }
 
@@ -2670,7 +2708,7 @@ private fn metaschema(uri: String, o: Options) -> Schema! {
   mo.validate_schema = false
   mo.max_documents = METASCHEMA_DOCUMENTS
   mo.base_uri = uri
-  mo.assert_format = "never"
+  mo.assert_format = Never
   compile_value(doc, mo)
 }
 
@@ -2719,7 +2757,7 @@ type Compiler {
 fn compiler(o: Options) -> Compiler! {
   var metas: Map[String, Schema] = {}
   if o.validate_schema {
-    for draft in [DRAFT7, DRAFT2019, DRAFT2020] {
+    for draft in Draft.all() {
       let uri = metaschema_uri(draft)
       metas[uri] = metaschema(uri, o)
     }
@@ -2741,14 +2779,21 @@ fn check_format(name: String, s: String) -> Bool {
 let METASCHEMA_DOCUMENTS = 64
 
 // The metaschema of a draft.
-fn metaschema_uri(draft: Int) -> String {
-  if draft == DRAFT7 {
-    return "http://json-schema.org/draft-07/schema"
+fn metaschema_uri(draft: Draft) -> String {
+  match draft {
+    Draft7 -> "http://json-schema.org/draft-07/schema"
+    Draft2019 -> "https://json-schema.org/draft/2019-09/schema"
+    Draft2020 -> "https://json-schema.org/draft/2020-12/schema"
   }
-  if draft == DRAFT2019 {
-    return "https://json-schema.org/draft/2019-09/schema"
+}
+
+// A draft as the number the validation compares.
+private fn number(draft: Draft) -> Int {
+  match draft {
+    Draft7 -> drafts.DRAFT7
+    Draft2019 -> drafts.DRAFT2019
+    Draft2020 -> drafts.DRAFT2020
   }
-  "https://json-schema.org/draft/2020-12/schema"
 }
 
 // ================================================================ output formats

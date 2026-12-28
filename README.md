@@ -109,7 +109,7 @@ let PROFILE = """
 | `c.compile(text) -> Schema!`, `c.compile_value(v) -> Schema!` | Compiles with the `Compiler`'s options. |
 | `jsonschema.check_schema(v, o) -> !` | Checks a schema against its metaschema only. |
 
-A schema that can't compile fails with `Invalid`: text that isn't JSON, a schema that doesn't match its metaschema, a `$ref` to nothing, a document that can't be loaded, a pattern that isn't ECMA-262 (or that RE2 can't run, by default), an unknown format with `unknown_formats: "error"`.
+A schema that can't compile fails with `Invalid`: text that isn't JSON, a schema that doesn't match its metaschema, a `$ref` to nothing, a document that can't be loaded, a pattern that isn't ECMA-262 (or that RE2 can't run, by default), an unknown format with `unknown_formats: jsonschema.RefuseUnknown`.
 
 Compiling does all the work that doesn't depend on the value: it loads every document, resolves every `$ref`, compiles every pattern and finds each keyword's subschemas. A `Schema` is then a plain value: keep it, copy it, send it to other processes.
 
@@ -141,8 +141,8 @@ jsonschema: the schema doesn't match its metaschema https://json-schema.org/draf
 | `s.validate_text(text) -> !` | The same, from JSON text (`Invalid` when it isn't JSON). |
 | `s.errors(v) -> List[Unit]` | Every error, flat, as the `basic` output lists them. Empty when the value matches. |
 | `s.check(v) -> Unit` | The whole result as a tree (the `detailed` output): `valid`, then the units under it. |
-| `s.output(v, form) -> jsonvalue.Value!` | The specification's output format as JSON: `"flag"`, `"basic"` or `"detailed"`. |
-| `s.draft() -> Int` | The draft of the schema's root: `DRAFT2020`, `DRAFT2019` or `DRAFT7`. |
+| `s.output(v, form) -> jsonvalue.Value` | The specification's output format as JSON: `jsonschema.Flag`, `jsonschema.Basic` or `jsonschema.Detailed`. |
+| `s.draft() -> Draft` | The draft of the schema's root: `jsonschema.Draft2020`, `Draft2019` or `Draft7`. |
 
 ```binx
 schema.validate_text('{"provider": "T", "city": "Toronto", "interval_s": 30.5, "zone": {"lat": 45.5}, "speed": 90}') catch e {
@@ -180,9 +180,9 @@ let bad = jsonvalue.parse('{"provider": "TrackQC", "city": "Quebec", "interval_s
 for u in schema.errors(bad) {
   print("{u.instance_location}  {u.keyword_location}  {u.error}")
 }
-print(schema.output(bad, "flag")?.encode())
-print(schema.output(bad, "basic")?.encode())
-print(schema.output(bad, "detailed")?.encode())
+print(schema.output(bad, jsonschema.Flag).encode())
+print(schema.output(bad, jsonschema.Basic).encode())
+print(schema.output(bad, jsonschema.Detailed).encode())
 ```
 
 ```
@@ -201,13 +201,13 @@ Everything is in `jsonschema.Options`; build it with named fields, and the `with
 
 | Setting | Default | What it does |
 |---|---|---|
-| `draft` | `2020` | The draft of a schema without `$schema`: `DRAFT2020`, `DRAFT2019` or `DRAFT7`. |
+| `draft` | `jsonschema.Draft2020` | The draft of a schema without `$schema`: `Draft2020`, `Draft2019` or `Draft7`. |
 | `base_uri` | `"json-schema:///"` | The URI of the schema itself, against which its relative `$id`s and `$ref`s resolve. |
-| `assert_format` | `"auto"` | `"auto"`: `format` is checked in draft 7, and in 2019-09 and 2020-12 only when the metaschema turns on the format-assertion vocabulary (otherwise it's an annotation, as those drafts say). `"always"`: checked in every draft. `"never"`: never. |
-| `unknown_formats` | `"ignore"` | A format nobody knows: `"ignore"` it, or refuse the schema (`"error"`) when the format would be checked. |
+| `assert_format` | `jsonschema.AsDraft` | `AsDraft`: `format` is checked in draft 7, and in 2019-09 and 2020-12 only when the metaschema turns on the format-assertion vocabulary (otherwise it's an annotation, as those drafts say). `Always`: checked in every draft. `Never`: never. |
+| `unknown_formats` | `jsonschema.PassUnknown` | A format nobody knows: every value passes, or the schema is refused (`RefuseUnknown`) when the format would be checked. |
 | `formats` | `{}` | Your formats, by name (`with_format`). They replace built-in ones of the same name. |
 | `assert_content` | `false` | Check `contentEncoding`, `contentMediaType` and `contentSchema`, instead of keeping them as annotations. |
-| `unsupported_patterns` | `"error"` | A valid ECMA-262 pattern RE2 can't run: `"error"` refuses the schema; `"ignore"` lets the keyword pass every value. |
+| `unsupported_patterns` | `jsonschema.RefusePattern` | A valid ECMA-262 pattern RE2 can't run: the schema is refused, or the keyword lets every value pass (`PassPattern`). |
 | `patterns` | `none` | Your own regex engine (`with_patterns`); none: ECMA-262 through the regex package. |
 | `documents` | `{}` | Schemas by URI, as JSON text (`with_document`): remote `$ref`s, custom metaschemas. |
 | `loader` | `none` | A function called for a URI that is neither built in nor in `documents` (`with_loader`); none: such a `$ref` fails the compilation. |
@@ -244,7 +244,7 @@ fn quebec_phone(v: jsonvalue.Value) -> Bool {
 }
 
 fn main() -> ! {
-  let o = jsonschema.Options(assert_format: "always")
+  let o = jsonschema.Options(assert_format: jsonschema.Always)
     .with_loader(shared)
     .with_format("quebec-phone", quebec_phone)
     .with_document("https://fleet.example/schemas/city.json", '{"enum": ["Montreal", "Quebec", "Laval"]}')
@@ -285,7 +285,7 @@ A loader's failure, or text that isn't JSON, fails the compilation with `Invalid
 | `json-pointer`, `relative-json-pointer` | RFC 6901; the relative JSON pointer draft. |
 | `regex` | ECMA-262 (the same reader as `pattern`). |
 
-A format applies to strings only; other types pass. An unknown format passes, or fails the compilation with `unknown_formats: "error"`.
+A format applies to strings only; other types pass. An unknown format passes, or fails the compilation with `unknown_formats: jsonschema.RefuseUnknown`.
 
 The checks can be used alone:
 
@@ -322,7 +322,7 @@ let _ = jsonschema.compile('{"pattern": "^(?!Toronto)"}') catch e {
   print(e.message)          // jsonschema: the pattern ^(?!Toronto) can't be run: lookahead and lookbehind
   interval
 }
-let lenient = jsonschema.compile_with('{"pattern": "^(?!Toronto)"}', jsonschema.Options(unsupported_patterns: "ignore"))
+let lenient = jsonschema.compile_with('{"pattern": "^(?!Toronto)"}', jsonschema.Options(unsupported_patterns: jsonschema.PassPattern))
 print(lenient.is_valid(jsonvalue.parse('"Toronto"')))      // true
 ```
 
@@ -333,13 +333,13 @@ With `"ignore"`, the `pattern` keyword passes every string, a `patternProperties
 A schema's `$schema` picks its draft: `https://json-schema.org/draft/2020-12/schema`, `https://json-schema.org/draft/2019-09/schema` or `http://json-schema.org/draft-07/schema#`. Without one, `Options.draft` does. Each embedded resource (a subschema with its own `$id`) may name its own `$schema`.
 
 ```binx
-let seven = jsonschema.compile_with('{"items": [{"type": "string"}], "additionalItems": false}', jsonschema.Options(draft: jsonschema.DRAFT7))
-print("{seven.draft()} {seven.is_valid(jsonvalue.parse('["Laval", 2]'))}")      // 7 false
+let seven = jsonschema.compile_with('{"items": [{"type": "string"}], "additionalItems": false}', jsonschema.Options(draft: jsonschema.Draft7))
+print("{seven.draft().text()} {seven.is_valid(jsonvalue.parse('["Laval", 2]'))}")      // draft-07 false
 ```
 
-A custom metaschema is a document (`documents` or the loader). Its `$vocabulary` turns vocabularies on and off: a schema whose metaschema leaves out the validation vocabulary ignores `type`, `minimum` and the rest, and one that names the format-assertion vocabulary checks formats (with `assert_format: "auto"`). A required vocabulary this package doesn't know fails the compilation; an optional one is ignored. A metaschema can name another metaschema as its own: the chain is followed.
+A custom metaschema is a document (`documents` or the loader). Its `$vocabulary` turns vocabularies on and off: a schema whose metaschema leaves out the validation vocabulary ignores `type`, `minimum` and the rest, and one that names the format-assertion vocabulary checks formats (with `assert_format: jsonschema.AsDraft`). A required vocabulary this package doesn't know fails the compilation; an optional one is ignored. A metaschema can name another metaschema as its own: the chain is followed.
 
-The constants: `DRAFT7`, `DRAFT2019`, `DRAFT2020`, and `metaschema_uri(draft)` gives a draft's metaschema URI.
+`metaschema_uri(draft)` gives a draft's metaschema URI. A draft that arrives as text is `jsonschema.Draft.from("2019-09")`.
 
 ## Other functions
 
@@ -352,7 +352,7 @@ The constants: `DRAFT7`, `DRAFT2019`, `DRAFT2020`, and `metaschema_uri(draft)` g
 
 ```binx
 print(jsonschema.resolve_uri("https://fleet.example/schemas/fleet.json", "../shared/point.json#lat"))   // https://fleet.example/shared/point.json#lat
-print(jsonschema.metaschema_uri(jsonschema.DRAFT2019))   // https://json-schema.org/draft/2019-09/schema
+print(jsonschema.metaschema_uri(jsonschema.Draft2019))   // https://json-schema.org/draft/2019-09/schema
 jsonschema.check_schema(jsonvalue.parse('{"minimum": "five"}'), jsonschema.Options()) catch e {
   print(e.message)   // jsonschema: the schema doesn't match its metaschema https://json-schema.org/draft/2020-12/schema: at '/minimum': must be number, not string
 }
@@ -363,8 +363,8 @@ jsonschema.check_schema(jsonvalue.parse('{"minimum": "five"}'), jsonschema.Optio
 Where the specification leaves room, or the work needed a decision, this is what was chosen:
 
 - **The default base URI is `json-schema:///`**, so a schema without `$id` can still use relative `$ref`s between its parts. Set `base_uri` to the file's real URI if you load siblings by relative path.
-- **Formats**: checked in draft 7, annotations in 2019-09 and 2020-12 unless the metaschema asks for them (`assert_format: "auto"`). The suite's optional format tests are run with `"always"`.
-- **Unknown formats pass** (the specification allows both). `unknown_formats: "error"` refuses them.
+- **Formats**: checked in draft 7, annotations in 2019-09 and 2020-12 unless the metaschema asks for them (`assert_format: jsonschema.AsDraft`). The suite's optional format tests are run with `Always`.
+- **Unknown formats pass** (the specification allows both). `unknown_formats: jsonschema.RefuseUnknown` refuses them.
 - **Content is an annotation** by default; `assert_content` checks it.
 - **IDNA2008 is approximated where full Unicode tables would be needed**: the contextual rules (ZWJ, ZWNJ, middle dot, Greek and Hebrew signs, Katakana middle dot, Arabic digits), the virama list and the joining types are written out from Unicode 15; the Bidi rule uses Unicode categories through the regex package. There is no UTS #46 mapping: a hostname is checked as written, not lower-cased or NFC-normalized first (only the ideographic and full-width dots U+3002, U+FF0E and U+FF61 are taken as dots).
 - **`$recursiveRef`** (2019-09) goes to the outermost schema in the dynamic scope with `$recursiveAnchor: true`, as the 2019-09 text says; `$dynamicRef` to the outermost one with the matching `$dynamicAnchor`, when the reference's own target has one too.
@@ -383,7 +383,7 @@ Where the specification leaves room, or the work needed a decision, this is what
 | 2019-09 | 78 | 451 | 2,329 | 2,329 | 0 | 0 |
 | 7 | 64 | 324 | 1,877 | 1,877 | 0 | 0 |
 
-Every schema is also checked against its metaschema (`validate_schema: true`). `optional/format/` runs with `assert_format: "always"`, and `optional/content` with `assert_content: true`: they test those optional behaviours. Nothing is skipped and nothing fails, the ECMA-262 regex tests (`optional/ecmascript-regex`), the big numbers (`optional/bignum`) and the IDN hostnames included.
+Every schema is also checked against its metaschema (`validate_schema: true`). `optional/format/` runs with `assert_format: jsonschema.Always`, and `optional/content` with `assert_content: true`: they test those optional behaviours. Nothing is skipped and nothing fails, the ECMA-262 regex tests (`optional/ecmascript-regex`), the big numbers (`optional/bignum`) and the IDN hostnames included.
 
 ## Compared with Go and Rust
 

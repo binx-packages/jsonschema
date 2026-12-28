@@ -38,7 +38,7 @@ private fn profile_schema() -> jsonschema.Schema {
 
 // Reading and compiling the fleet schema (its metaschema check included, as Go's).
 fn bench_compile() -> Int {
-  fleet_schema().draft()
+  fleet_schema().draft().text().len()
 }
 
 // Making a Compiler: the three built-in metaschemas compiled.
@@ -60,7 +60,7 @@ fn bench_compiler_compile_x100() -> Int {
     let s = c.compile(text) catch {
       panic("the fleet schema doesn't compile")
     }
-    n += s.draft()
+    n += s.draft().text().len()
   }
   n
 }
@@ -68,7 +68,7 @@ fn bench_compiler_compile_x100() -> Int {
 // Setup for the profile benchmarks: compiling, reading both profiles.
 fn bench_setup_profile() -> Int {
   let s = profile_schema()
-  read("bench/profile.json").len() + read("bench/profile_bad.json").len() + s.draft()
+  read("bench/profile.json").len() + read("bench/profile_bad.json").len() + s.draft().text().len()
 }
 
 // The setup, then a valid profile validated 100 times.
@@ -101,7 +101,7 @@ fn bench_invalid_profile_errors_x100() -> Int {
 // Setup for the fleet: compiling, reading 290 KB.
 fn bench_setup_fleet() -> Int {
   let s = fleet_schema()
-  read("bench/fleet.json").len() + s.draft()
+  read("bench/fleet.json").len() + s.draft().text().len()
 }
 
 // The setup, then 500 profiles validated 10 times.

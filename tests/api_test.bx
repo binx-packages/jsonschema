@@ -50,7 +50,7 @@ fn test_a_good_profile_is_valid() -> ! {
   s.validate(value(GOOD))?
   s.validate_text(GOOD)?
   assert_eq(s.errors(value(GOOD)).len(), 0)
-  assert_eq(s.draft(), jsonschema.DRAFT2020)
+  assert_eq(s.draft(), jsonschema.Draft2020)
   assert(s.check(value(GOOD)).valid)
 }
 
@@ -87,18 +87,14 @@ fn test_text_that_isnt_json_is_invalid() -> ! {
 
 fn test_output_formats() -> ! {
   let s = profile()
-  assert_eq(s.output(value(GOOD), "flag").encode(), '{"valid":true}')
-  assert_eq(s.output(value(BAD), "flag").encode(), '{"valid":false}')
-  assert_eq(s.output(value(GOOD), "basic").encode(), '{"valid":true}')
-  assert_eq(s.output(value(GOOD), "detailed").encode(), '{"valid":true}')
-  let basic = s.output(value('{"provider": "TrackQC", "city": "Laval", "interval_s": 0}'), "basic")
+  assert_eq(s.output(value(GOOD), jsonschema.Flag).encode(), '{"valid":true}')
+  assert_eq(s.output(value(BAD), jsonschema.Flag).encode(), '{"valid":false}')
+  assert_eq(s.output(value(GOOD), jsonschema.Basic).encode(), '{"valid":true}')
+  assert_eq(s.output(value(GOOD), jsonschema.Detailed).encode(), '{"valid":true}')
+  let basic = s.output(value('{"provider": "TrackQC", "city": "Laval", "interval_s": 0}'), jsonschema.Basic)
   assert_eq(basic.encode(), '{"valid":false,"errors":[{"keywordLocation":"/properties","absoluteKeywordLocation":"https://fleet.example/schemas/provider.json#/properties","instanceLocation":"","error":"the property interval_s doesn\'t match its schema"},{"keywordLocation":"/properties/interval_s/minimum","absoluteKeywordLocation":"https://fleet.example/schemas/provider.json#/properties/interval_s/minimum","instanceLocation":"/interval_s","error":"must be at least 1, not 0"}]}')
-  let detailed = s.output(value('{"provider": "TrackQC", "city": "Laval", "interval_s": 0}'), "detailed")
+  let detailed = s.output(value('{"provider": "TrackQC", "city": "Laval", "interval_s": 0}'), jsonschema.Detailed)
   assert_eq(detailed.encode(), '{"valid":false,"keywordLocation":"","absoluteKeywordLocation":"https://fleet.example/schemas/provider.json#","instanceLocation":"","errors":[{"valid":false,"keywordLocation":"/properties","absoluteKeywordLocation":"https://fleet.example/schemas/provider.json#/properties","instanceLocation":"","errors":[{"valid":false,"keywordLocation":"/properties/interval_s/minimum","absoluteKeywordLocation":"https://fleet.example/schemas/provider.json#/properties/interval_s/minimum","instanceLocation":"/interval_s","error":"must be at least 1, not 0"}]}]}')
-  s.output(value(GOOD), "verbose") catch Invalid {
-    return
-  }
-  assert(false, "verbose accepted")
 }
 
 // ================================================================ compiling
@@ -122,7 +118,7 @@ fn test_schemas_that_cant_compile_say_why() {
   assert_eq(refused('{"pattern": "(?i)a"}', lax), "jsonschema: the pattern (?i)a isn't ECMA-262: (? must be followed by :, =, !, <= , <! or <name>")
   assert_eq(refused('{"pattern": "\\\\p{Klingon}"}', lax), 'jsonschema: the pattern \\p{Klingon} can\'t be run: regex: invalid character class range: `\\p{Klingon}` (at character 1 of the pattern)')
   assert_eq(refused('{"pattern": "(?=a)"}', lax), "jsonschema: the pattern (?=a) can't be run: lookahead and lookbehind")
-  assert_eq(refused('{"format": "postal-code"}', jsonschema.Options(assert_format: "always", unknown_formats: "error")), "jsonschema: the format postal-code is unknown")
+  assert_eq(refused('{"format": "postal-code"}', jsonschema.Options(assert_format: jsonschema.Always, unknown_formats: jsonschema.RefuseUnknown)), "jsonschema: the format postal-code is unknown")
 }
 
 fn test_documents_and_loaders() -> ! {
@@ -149,7 +145,7 @@ fn test_documents_and_loaders() -> ! {
 }
 
 fn test_custom_formats_and_patterns() -> ! {
-  let o = jsonschema.Options(assert_format: "always")
+  let o = jsonschema.Options(assert_format: jsonschema.Always)
     .with_format("postal-code", fn(v: jsonvalue.Value) -> Bool {
     let s = v.as_string() ?? ""
     s.len() == 7 and s.slice(3, 4) == " "
@@ -163,17 +159,17 @@ fn test_custom_formats_and_patterns() -> ! {
   let starts = jsonschema.compile_with('{"pattern": "Mont"}', engine)
   assert(starts.is_valid(value('"Montreal"')))
   assert(not starts.is_valid(value('"Laval"')))
-  let ignored = jsonschema.compile_with('{"pattern": "(?=a)", "patternProperties": {"(?!x)": false}}', jsonschema.Options(unsupported_patterns: "ignore"))
+  let ignored = jsonschema.compile_with('{"pattern": "(?=a)", "patternProperties": {"(?!x)": false}}', jsonschema.Options(unsupported_patterns: jsonschema.PassPattern))
   assert(ignored.is_valid(value('{"b": 1}')))
   assert(ignored.is_valid(value('"b"')))
 }
 
 fn test_unknown_formats_pass_by_default() -> ! {
-  let s = jsonschema.compile_with('{"format": "postal-code"}', jsonschema.Options(assert_format: "always"))
+  let s = jsonschema.compile_with('{"format": "postal-code"}', jsonschema.Options(assert_format: jsonschema.Always))
   assert(s.is_valid(value('"anything"')))
-  let off = jsonschema.compile_with('{"format": "email"}', jsonschema.Options(assert_format: "never"))
+  let off = jsonschema.compile_with('{"format": "email"}', jsonschema.Options(assert_format: jsonschema.Never))
   assert(off.is_valid(value('"not an email"')))
-  let draft7 = jsonschema.compile_with('{"format": "email"}', jsonschema.Options(draft: jsonschema.DRAFT7))
+  let draft7 = jsonschema.compile_with('{"format": "email"}', jsonschema.Options(draft: jsonschema.Draft7))
   assert(not draft7.is_valid(value('"not an email"')))
 }
 
@@ -202,9 +198,9 @@ fn test_is_valid_can_look_at_everything() -> ! {
 
 fn test_check_schema() -> ! {
   jsonschema.check_schema(value('{"type": "string"}'), jsonschema.Options())?
-  jsonschema.check_schema(value('{"type": "string"}'), jsonschema.Options(draft: jsonschema.DRAFT2019))?
-  jsonschema.check_schema(value('{"type": "string"}'), jsonschema.Options(draft: jsonschema.DRAFT7))?
-  jsonschema.check_schema(value('{"minLength": -1}'), jsonschema.Options(draft: jsonschema.DRAFT7)) catch e {
+  jsonschema.check_schema(value('{"type": "string"}'), jsonschema.Options(draft: jsonschema.Draft2019))?
+  jsonschema.check_schema(value('{"type": "string"}'), jsonschema.Options(draft: jsonschema.Draft7))?
+  jsonschema.check_schema(value('{"minLength": -1}'), jsonschema.Options(draft: jsonschema.Draft7)) catch e {
     assert(e.message.starts_with("jsonschema: the schema doesn't match its metaschema http://json-schema.org/draft-07/schema"), e.message)
     return
   }
@@ -324,7 +320,7 @@ fn test_long_objects_and_arrays_keep_their_annotations() -> ! {
 
 // A pattern that can't run, ignored, matches nothing.
 fn test_ignored_patterns_match_nothing() -> ! {
-  let s = jsonschema.compile_with('{"patternProperties": {"(?=a)": false}}', jsonschema.Options(unsupported_patterns: "ignore"))
+  let s = jsonschema.compile_with('{"patternProperties": {"(?=a)": false}}', jsonschema.Options(unsupported_patterns: jsonschema.PassPattern))
   assert_eq(s.errors(value('{"a": 1}')).len(), 0)
 }
 
@@ -405,7 +401,7 @@ fn test_custom_metaschemas() -> ! {
   let draft2019 = o.with_document("https://fleet.example/meta2019", '{"$schema": "https://json-schema.org/draft/2019-09/schema", "$vocabulary": {"https://json-schema.org/draft/2019-09/vocab/core": true, "https://json-schema.org/draft/2019-09/vocab/format": true}}')
   let s3 = jsonschema.compile_with('{"$schema": "https://fleet.example/meta2019", "minimum": 5}', draft2019)
   assert(s3.is_valid(value("1")))
-  assert_eq(s3.draft(), jsonschema.DRAFT2019)
+  assert_eq(s3.draft(), jsonschema.Draft2019)
   let unknown = o.with_document("https://fleet.example/strict", '{"$vocabulary": {"https://fleet.example/vocab/units": true}}')
   assert_eq(refused('{"$schema": "https://fleet.example/strict"}', unknown), "jsonschema: the metaschema https://fleet.example/strict requires a vocabulary this package doesn't know")
   let not_object = o.with_document("https://fleet.example/list", '[1]')
@@ -414,10 +410,19 @@ fn test_custom_metaschemas() -> ! {
   assert(jsonschema.compile_with('{"$schema": "https://fleet.example/meta", "minimum": 5}', checked).is_valid(value("6")))
 }
 
+fn test_each_draft_names_itself() -> ! {
+  for draft in jsonschema.Draft.all() {
+    let named = jsonschema.compile(jsonvalue.object().string("$schema", jsonschema.metaschema_uri(draft)).done().encode())
+    assert_eq(named.draft().text(), draft.text())
+    let set = jsonschema.compile_with('{}', jsonschema.Options(draft: draft))
+    assert_eq(set.draft().text(), draft.text())
+  }
+}
+
 fn test_metaschema_uris() {
-  assert_eq(jsonschema.metaschema_uri(jsonschema.DRAFT7), "http://json-schema.org/draft-07/schema")
-  assert_eq(jsonschema.metaschema_uri(jsonschema.DRAFT2019), "https://json-schema.org/draft/2019-09/schema")
-  assert_eq(jsonschema.metaschema_uri(jsonschema.DRAFT2020), "https://json-schema.org/draft/2020-12/schema")
+  assert_eq(jsonschema.metaschema_uri(jsonschema.Draft7), "http://json-schema.org/draft-07/schema")
+  assert_eq(jsonschema.metaschema_uri(jsonschema.Draft2019), "https://json-schema.org/draft/2019-09/schema")
+  assert_eq(jsonschema.metaschema_uri(jsonschema.Draft2020), "https://json-schema.org/draft/2020-12/schema")
 }
 
 fn test_a_schema_validates_from_many_processes() -> ! {
@@ -448,12 +453,12 @@ fn test_a_compiler_keeps_its_metaschemas() -> ! {
     assert(e.message.contains("doesn't match its metaschema https://json-schema.org/draft/2020-12/schema"), e.message)
     s
   }
-  assert_eq(wrong.draft(), jsonschema.DRAFT2020)
+  assert_eq(wrong.draft(), jsonschema.Draft2020)
   let broken = c.compile("\{") catch e {
     assert(e.message.contains("isn't JSON"), e.message)
     s
   }
-  assert_eq(broken.draft(), jsonschema.DRAFT2020)
+  assert_eq(broken.draft(), jsonschema.Draft2020)
 
   // A metaschema it doesn't keep is compiled each time.
   let meta = '{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://fleet.example/meta", "$vocabulary": {"https://json-schema.org/draft/2020-12/vocab/core": true}, "$ref": "https://json-schema.org/draft/2020-12/schema"}'
@@ -464,7 +469,7 @@ fn test_a_compiler_keeps_its_metaschemas() -> ! {
   // Without metaschema checks it keeps none.
   let quick = jsonschema.compiler(jsonschema.Options(validate_schema: false))
   assert_eq(quick.metaschemas.len(), 0)
-  assert_eq(quick.compile('{"type": "decimal"}').draft(), jsonschema.DRAFT2020)
+  assert_eq(quick.compile('{"type": "decimal"}').draft(), jsonschema.Draft2020)
 }
 
 fn test_formats_can_be_checked_alone() {
