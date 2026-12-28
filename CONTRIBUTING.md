@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. The official JSON Schema Test Suite runs in `suite_test.bx` and must keep passing in full; to update it, copy a newer `tests/` and `remotes/` into `testdata/`. `jsonvalue` and `regex` are expected beside this folder. Format with `binx fmt`, and say what changed in the README.
+Every change comes with a test, and `./test.sh` passes: it runs the tests and requires every line of the package to run. The official JSON Schema Test Suite runs in `tests/suite_test.bx` and must keep passing in full; to update it, copy a newer `tests/` and `remotes/` into `tests/data/`. `jsonvalue` and `regex` are expected beside this folder. Format with `binx fmt`, and say what changed in the README.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

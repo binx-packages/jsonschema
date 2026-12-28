@@ -1,11 +1,11 @@
 /*
-  suite_test.bx: the official JSON-Schema-Test-Suite (testdata/, MIT, see
+  suite_test.bx: the official JSON-Schema-Test-Suite (tests/data/, MIT, see
   NOTICE), every file of drafts 2020-12, 2019-09 and 7, optional/ and
   optional/format/ included.
 
     Each case is validated twice, with is_valid and with errors(), and
     both must give the suite's answer. The suite's remote schemas
-    (testdata/remotes) are served as http://localhost:1234/ by a loader.
+    (tests/data/remotes) are served as http://localhost:1234/ by a loader.
     optional/format runs with assert_format "always", optional/content
     with assert_content: both are optional behaviours the suite tests.
 */
@@ -14,15 +14,15 @@ import fs
 import jsonschema
 import jsonvalue
 
-let SUITE = "testdata/tests"
+let SUITE = "tests/data/tests"
 let REMOTES = "http://localhost:1234/"
 
-// The suite's remote schemas, read from testdata/remotes.
+// The suite's remote schemas, read from tests/data/remotes.
 private fn remote(uri: String) -> String! {
   if not uri.starts_with(REMOTES) {
     return NotFound("no remote {uri}")
   }
-  fs.read("testdata/remotes/" + uri.slice(REMOTES.len(), uri.len()))
+  fs.read("tests/data/remotes/" + uri.slice(REMOTES.len(), uri.len()))
 }
 
 // Every .json file under a folder.

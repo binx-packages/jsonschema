@@ -375,7 +375,7 @@ Where the specification leaves room, or the work needed a decision, this is what
 
 ## The official test suite
 
-`suite_test.bx` runs **every file** of the [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) for drafts 2020-12, 2019-09 and 7, in `testdata/` (MIT license, `testdata/LICENSE`), `optional/` and `optional/format/` included. Its remotes are served at `http://localhost:1234/` through a loader that reads `testdata/remotes/`.
+`tests/suite_test.bx` runs **every file** of the [JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) for drafts 2020-12, 2019-09 and 7, in `tests/data/` (MIT license, `tests/data/LICENSE`), `optional/` and `optional/format/` included. Its remotes are served at `http://localhost:1234/` through a loader that reads `tests/data/remotes/`.
 
 | Draft | Files | Groups | Tests | Pass | Skipped | Failing |
 |---|---|---|---|---|---|---|
@@ -425,7 +425,7 @@ What the others have that this package lacks:
 
 ## Speed
 
-The same work in BinX and in Go's santhosh-tekuri/jsonschema v6.0.3, on the same input, on an Apple M1. The schema is `bench/profile.schema.json`: a fleet of GPS provider profiles (`$ref`, `enum`, `pattern`, `format`, `multipleOf`, `patternProperties`, `additionalProperties`, `unevaluatedProperties`, `uniqueItems`). The fleet is `bench/fleet.json`, 500 made-up profiles (290 KB, written by `bench/make_input.py`). `binx bench` runs `jsonschema_bench.bx`; `cd bench/go && go test -bench .` runs the Go side.
+The same work in BinX and in Go's santhosh-tekuri/jsonschema v6.0.3, on the same input, on an Apple M1. The schema is `bench/profile.schema.json`: a fleet of GPS provider profiles (`$ref`, `enum`, `pattern`, `format`, `multipleOf`, `patternProperties`, `additionalProperties`, `unevaluatedProperties`, `uniqueItems`). The fleet is `bench/fleet.json`, 500 made-up profiles (290 KB, written by `bench/make_input.py`). `binx bench` runs `bench/jsonschema_bench.bx`; `cd bench/go && go test -bench .` runs the Go side.
 
 A BinX benchmark can't keep a value between calls, so each one compiles its schema and reads its input, then repeats the work 100 times (10 for the fleet); the numbers below have that setup (timed alone in `setup profile` and `setup fleet`) taken out. The default row is `binx bench`; the tuned row is `binx bench --unchecked`, the build without array bounds and overflow checks.
 
@@ -451,17 +451,17 @@ Validation ties Go: the fleet is a little faster, a single profile within 5%, an
 
 ```sh
 ./test.sh                 # binx test --coverage --min 100: every line runs
-binx bench                # jsonschema_bench.bx
+binx bench                # bench/jsonschema_bench.bx
 binx bench --unchecked
 cd bench/go && go test -bench . -benchmem
 ```
 
-- `suite_test.bx`: the official suite, every file of three drafts (above).
-- `api_test.bx`: the API on the GPS provider profile: settings, loaders, errors and output formats, URIs (RFC 3986's own examples), custom metaschemas, exact numbers, short-circuits, many processes.
-- `jsonschema_format_test.bx`, `jsonschema_ecma_test.bx`: formats and patterns beyond the suite.
+- `tests/suite_test.bx`: the official suite, every file of three drafts (above).
+- `tests/api_test.bx`: the API on the GPS provider profile: settings, loaders, errors and output formats, URIs (RFC 3986's own examples), custom metaschemas, exact numbers, short-circuits, many processes.
+- `tests/jsonschema_format_test.bx`, `tests/jsonschema_ecma_test.bx`: formats and patterns beyond the suite.
 
 `tools/meta/gen.py` writes `jsonschema_meta.bx`, the built-in metaschemas, from the JSON files beside it.
 
 ## License
 
-Apache-2.0 (see LICENSE). The test suite in `testdata/` is MIT (see NOTICE).
+Apache-2.0 (see LICENSE). The test suite in `tests/data/` is MIT (see NOTICE).

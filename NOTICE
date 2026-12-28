@@ -3,9 +3,9 @@ Copyright 2026 Israel Pereira and the BinX contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This product includes the JSON Schema Test Suite (testdata/), from
+This product includes the JSON Schema Test Suite (tests/data/), from
 https://github.com/json-schema-org/JSON-Schema-Test-Suite,
-Copyright (c) 2012 Julian Berman, under the MIT License (testdata/LICENSE).
+Copyright (c) 2012 Julian Berman, under the MIT License (tests/data/LICENSE).
 
 This product includes the JSON Schema metaschemas of drafts 7, 2019-09 and
 2020-12 (tools/meta/, and as text in jsonschema_meta.bx), from
