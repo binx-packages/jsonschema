@@ -4,7 +4,7 @@
   or the RE2 text it becomes.
 */
 
-import jsonschema_ecma as ecma
+import checking.ecma
 import regex
 
 private fn outcome(p: String) -> String {

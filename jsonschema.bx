@@ -31,9 +31,9 @@
 */
 
 import base64
-import jsonschema_ecma as ecma
-import jsonschema_format as format
-import jsonschema_meta as meta
+import checking.ecma
+import checking.format
+import checking.meta
 import jsonvalue
 import regex
 

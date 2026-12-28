@@ -1,9 +1,9 @@
 /*
-  jsonschema_ecma.bx: JSON Schema's regular expressions (ECMA-262, read
+  ecma.bx: JSON Schema's regular expressions (ECMA-262, read
   with the `u` flag, as the 2020-12 specification asks) checked and
   turned into the RE2 syntax of the regex package.
 
-    let t = jsonschema_ecma.translate('^\p{Letter}+\s\d{3}$')
+    let t = ecma.translate('^\p{Letter}+\s\d{3}$')
     t.valid       true: it's ECMA-262
     t.supported   true: RE2 can run it
     t.pattern     the same pattern for regex.compile

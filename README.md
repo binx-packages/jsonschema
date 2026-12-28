@@ -460,7 +460,7 @@ cd bench/go && go test -bench . -benchmem
 - `tests/api_test.bx`: the API on the GPS provider profile: settings, loaders, errors and output formats, URIs (RFC 3986's own examples), custom metaschemas, exact numbers, short-circuits, many processes.
 - `tests/jsonschema_format_test.bx`, `tests/jsonschema_ecma_test.bx`: formats and patterns beyond the suite.
 
-`tools/meta/gen.py` writes `jsonschema_meta.bx`, the built-in metaschemas, from the JSON files beside it.
+`tools/meta/gen.py` writes `checking/meta.bx`, the built-in metaschemas, from the JSON files beside it.
 
 ## License
 

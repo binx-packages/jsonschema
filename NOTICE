@@ -8,6 +8,6 @@ https://github.com/json-schema-org/JSON-Schema-Test-Suite,
 Copyright (c) 2012 Julian Berman, under the MIT License (tests/data/LICENSE).
 
 This product includes the JSON Schema metaschemas of drafts 7, 2019-09 and
-2020-12 (tools/meta/, and as text in jsonschema_meta.bx), from
+2020-12 (tools/meta/, and as text in checking/meta.bx), from
 https://json-schema.org, published by the JSON Schema organisation under
 the BSD 3-Clause License and the Academic Free License 3.0.

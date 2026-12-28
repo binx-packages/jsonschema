@@ -1,9 +1,9 @@
 /*
-  jsonschema_format.bx: the formats JSON Schema names, checked the way
+  format.bx: the formats JSON Schema names, checked the way
   their RFCs write them.
 
-    jsonschema_format.check("date-time", "2026-12-17T09:30:00-05:00")   true
-    jsonschema_format.check("ipv4", "192.168.0.256")                    false
+    format.check("date-time", "2026-12-17T09:30:00-05:00")   true
+    format.check("ipv4", "192.168.0.256")                    false
 
   date-time, date, time (RFC 3339, leap seconds included), duration
   (RFC 3339 appendix A), email and idn-email (RFC 5321 and 6531),
@@ -25,7 +25,7 @@
     - small helpers
 */
 
-import jsonschema_ecma as ecma
+import checking.ecma
 import regex
 
 // ================================================================ the formats

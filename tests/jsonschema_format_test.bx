@@ -3,7 +3,7 @@
   already covers (suite_test.bx).
 */
 
-import jsonschema_format as format
+import checking.format
 
 private fn all(name: String, values: List[String], want: Bool) {
   for v in values {
