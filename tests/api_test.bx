@@ -478,3 +478,17 @@ fn test_formats_can_be_checked_alone() {
   assert(jsonschema.check_format("quebec-phone", "anything"))
   assert_eq(jsonschema.format_names().len(), 19)
 }
+
+// A pattern whose two digits end in the middle of a longer letter, sent by a visitor or
+// written in a schema: it isn't one, and nothing stops.
+fn test_hexadecimal_digits_that_are_letters() -> ! {
+  let s = jsonschema.compile_with("\{\"format\": \"regex\"}", jsonschema.Options(assert_format: jsonschema.Always))
+  assert(s.is_valid(jsonvalue.string("\\x1e")))
+  for odd in ["\\x1é", "\\xé", "\\u00é", "\\u123é", "\\u\{1é}", "\\x漢", "\\u漢1"] {
+    assert(not s.is_valid(jsonvalue.string(odd)), odd)
+  }
+  match jsonschema.compile("\{\"pattern\": \"\\\\x1é\"}") {
+    ok(_) -> panic("compiled")
+    err(e) -> assert(e.message.contains("hexadecimal"), e.message)
+  }
+}
