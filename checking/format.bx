@@ -185,7 +185,7 @@ private fn units(s: String, order: String, empty_ok: Bool) -> Bool {
     if i == start or i >= s.len() {
       return false
     }
-    let at = order.find(s.slice(i, i + 1)) ?? -1
+    let at = s.byte(i) < 128 ? order.find(s.slice(i, i + 1)) ?? -1 : -1
     if at < 0 or last >= 0 and at != last + 1 {
       return false
     }
@@ -991,7 +991,7 @@ fn uri_template(s: String) -> Bool {
 
 private fn expression(e: String) -> Bool {
   var body = e
-  if body != "" and "+#./;?&".contains(body.slice(0, 1)) {
+  if body != "" and body.byte(0) < 128 and "+#./;?&".contains(body.slice(0, 1)) {
     body = body.slice(1, body.len())
   }
   if body == "" {

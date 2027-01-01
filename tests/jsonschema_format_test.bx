@@ -70,3 +70,13 @@ fn test_small_formats() {
   all("regex", ['^[A-Z]\d[A-Z] ?\d[A-Z]\d$'], true)
   all("regex", ['(?P<x>a)'], false)
 }
+
+// A letter of two bytes is a wrong value, as any other.
+fn test_accents_in_every_format() {
+  for name in ["date", "time", "date-time", "duration", "email", "idn-email", "hostname", "idn-hostname", "ipv4", "ipv6", "uri", "uri-reference", "iri", "iri-reference", "uuid", "uri-template", "json-pointer", "relative-json-pointer", "regex"] {
+    for text in ["é", "Pé", "P1é", "PT1é", '{é}', 'a{é}', "::é", "1é", "é@é.ca", "a@[é]", "a@[IPv6:é]", "http://é", "http://[é]", "http://a:é", "xn--é", "aéé--b", "\\é", "\\cé", "[é-a]", "(?<é>a)", "\\k<é>", "\\xé", "\\u\{é}", "\\p\{é}", "2026-01-0é", "2026-01-01é10:00:00Z", "2026-01-01T10:00:0é", "/é~é", "0é"] {
+      let _ = format.check(name, text)
+    }
+  }
+  assert(not format.check("duration", "P1é"))
+}
